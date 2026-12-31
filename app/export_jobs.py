@@ -50,7 +50,7 @@ def start(data):
     project = copy.deepcopy(data["project"])
     core.validate_project(project)
     plan = export_plan(project, data.get("scope", "current"), data.get("excludedSharedUnits", ()),
-                       data.get("repairCollapsedUV", False))
+                       data.get("repairCollapsedUV", False), data.get("originalQuality", False))
     if not plan["canExport"]:
         raise ValueError("\n".join(row["message"] for row in plan["issues"]) or "请选择导出目标")
     package_name(data.get("packageName"))
@@ -65,6 +65,7 @@ def start(data):
         request = dict(project=project, scope=plan["scope"], preview=data.get("preview"),
                        previewRevision=data.get("previewRevision"), packageName=data.get("packageName"),
                        excludedSharedUnits=plan["excludedSharedUnits"], repairCollapsedUV=plan["repairCollapsedUV"],
+                       originalQuality=plan["originalQuality"],
                        output=str(staging), jobId=identity)
         core.atomic_write(job / "request.json", core.json_bytes(request))
         state = dict(jobId=identity, state="running", stage="queued", message="已记录当前工程，正在准备导出", progress=0,
