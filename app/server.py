@@ -222,7 +222,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 result = core.text_image(data)
             elif path == "/api/export-plan":
                 result = weapon_export.export_plan(data["project"], data.get("scope", "current"), data.get("excludedSharedUnits", ()),
-                                                   data.get("repairCollapsedUV", False), data.get("originalQuality", False))
+                                                   data.get("repairCollapsedUV", False), data.get("originalQuality", False),
+                                                   data.get("quality"))
             elif path == "/api/export":
                 result = export_jobs.start(data)
             elif path == "/api/export-cancel":

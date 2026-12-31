@@ -243,7 +243,7 @@
     <form method="dialog" class="dialog-header"><h2 id="export-title">导出当前武器</h2><button aria-label="关闭">×</button></form>
     <form id="export-form" class="dialog-content">
       <label class="field">包名<input id="export-name" type="text" maxlength="90" required autofocus></label>
-      <label class="wrap-control" title="开启后底图按游戏原生的 BC7 编码并保留全部 MIP，印花/底图图集提升到 4096，不压缩画质；导出体积会更大"><input id="export-original-quality" type="checkbox" checked>原画质导出（不压缩）</label>
+      <label class="field">导出画质<select id="export-quality" title="2K 使用 BC1 兼容编码；4K 为 BC7 + 4096 贴花图集（推荐）；8K 为 BC7 + 8192 图集（实验，需大内存和游戏实测）"><option value="2k">标准 2K（BC1 压缩，兼容）</option><option value="4k" selected>高 4K（BC7，推荐）</option><option value="8k">极高 8K（BC7，实验）</option></select></label>
       <div id="export-progress" hidden><progress id="job-progress" max="1" value="0"></progress><p id="job-message"></p><span id="job-elapsed" class="subtle"></span></div>
       <div id="export-result" role="status"></div>
     </form>
