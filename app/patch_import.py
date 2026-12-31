@@ -524,6 +524,9 @@ def import_patch_bytes(files: dict[str, bytes], *, label: str | None = None) -> 
             stock_manifest["version"] = version
             stock_manifest["catalogHash"] = catalog_hash
             stock_manifest["validation"] = "imported_patch_merged_with_stock"
+            stock_manifest["displayName"] = (label or "").strip() or pack_id
+            from datetime import datetime, timezone
+            stock_manifest["importedAt"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
             files_map = dict(stock_manifest.get("files", {}))
             for rel in deleted_files:
                 files_map.pop(rel, None)
@@ -569,6 +572,8 @@ def import_patch_bytes(files: dict[str, bytes], *, label: str | None = None) -> 
                                paintScope="selection", hiddenParts=[], restoredParts=[]))
             core.validate_project(project)
             report = dict(packId=pack_id, version=version, catalogHash=catalog_hash,
+                          displayName=stock_manifest.get("displayName"),
+                          importedAt=stock_manifest.get("importedAt"),
                           units=unit_results, materials=len(materials), textures=len(textures),
                           resources=dict(Counter(f"0x{rtype:016x}" for (_, rtype) in resources)),
                           ignored=[hex(rtype) for (_, rtype) in resources if rtype not in (UNIT, MATERIAL, TEXTURE)],
@@ -618,5 +623,5 @@ def import_patch_data(data):
                         side = next((n for n in archive.namelist() if Path(n).name == base + suffix), None)
                         if side is not None:
                             files[base + suffix] = archive.read(side)
-    return import_patch_bytes(files, label=data.get("label"))
+    return import_patch_bytes(files, label=data.get("name") or data.get("label"))
 

@@ -8,20 +8,103 @@ import re
 import shutil
 import uuid
 import zipfile
+from datetime import datetime, timezone
 
 import studio_core as core
 from compute_runtime import np
 from weapon_assets import validate_quads
 
 
+def _used_locks():
+    """Pack catalog hashes referenced by saved projects or recovery snapshots."""
+    used = {}
+    recovery = core.DATA / "recovery"
+    for name in ("autosave.json", "previous.json"):
+        path = recovery / name
+        if not path.is_file():
+            continue
+        try:
+            project = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        locks = project.get("assetLocks") if isinstance(project, dict) else None
+        if isinstance(locks, dict):
+            for value in locks.values():
+                if isinstance(value, str):
+                    used.setdefault(value, []).append("自动保存")
+    for path in sorted((core.DATA / "projects").glob("*/*/project.hd2project")):
+        try:
+            with zipfile.ZipFile(path) as archive:
+                project = json.loads(archive.read("project.json"))
+        except (OSError, ValueError, KeyError, zipfile.BadZipFile):
+            continue
+        locks = project.get("assetLocks") if isinstance(project, dict) else None
+        if not isinstance(locks, dict):
+            continue
+        label = path.parent.parent.name + " / " + path.parent.name
+        for value in locks.values():
+            if isinstance(value, str):
+                used.setdefault(value, []).append(label)
+    return used
+
+
 def list_packs():
+    stale = _used_locks()
     with core.LOCK:
-        results = [dict(id="stock/" + path.name, active=identity == core.PACK_HASH, manifest=manifest)
+        results = [dict(id="stock/" + path.name, active=identity == core.PACK_HASH, manifest=manifest,
+                        importedAt=None, inUse=manifest.get("catalogHash") in stale)
                    for identity, (path, manifest) in sorted(core.STOCK_PACKS.items(), key=lambda item: item[1][0])]
     for path in (core.DATA / "assets/installed").glob("*/*/asset_manifest.json"):
         manifest = json.loads(path.read_text(encoding="utf-8"))
-        results.append(dict(id=path.parent.relative_to(core.DATA / "assets").as_posix(), manifest=manifest))
+        imported = manifest.get("importedAt")
+        if not imported:
+            imported = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat(timespec="seconds")
+        results.append(dict(id=path.parent.relative_to(core.DATA / "assets").as_posix(), manifest=manifest,
+                            importedAt=imported, inUse=manifest.get("catalogHash") in stale))
     return results
+
+
+def delete_pack(data):
+    """Delete one imported asset version unless a project or recovery still locks it."""
+    if not isinstance(data, dict):
+        raise ValueError("资产删除请求无效")
+    identity = data.get("id")
+    if not isinstance(identity, str) or not identity.startswith("installed/"):
+        raise ValueError("只能删除已导入的资产版本")
+    parts = identity.split("/")
+    if len(parts) != 3 or any(not re.fullmatch(r"[A-Za-z0-9_.-]{1,70}", part) or part in (".", "..") for part in parts[1:]):
+        raise ValueError("资产版本 ID 无效")
+    pack_id, version = parts[1], parts[2]
+    root = core.DATA / "assets/installed" / pack_id / version
+    manifest_path = root / "asset_manifest.json"
+    if not manifest_path.is_file():
+        raise ValueError("资产版本不存在")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    catalog_hash = manifest.get("catalogHash")
+    if not isinstance(catalog_hash, str) or catalog_hash == core.PACK_HASH:
+        raise ValueError("默认资产版本不能删除")
+    used = _used_locks().get(catalog_hash, [])
+    users = set(used)
+    current = data.get("currentLocks")
+    if isinstance(current, list) and catalog_hash in current:
+        users.add("当前工程")
+    if users:
+        raise ValueError("该资产仍被工程使用，不能删除：" + "、".join(sorted(users)))
+    display = manifest.get("displayName") or pack_id
+    shutil.rmtree(root)
+    if root.parent.is_dir() and not any(root.parent.iterdir()):
+        root.parent.rmdir()
+    still_used = any(
+        json.loads(other.read_text(encoding="utf-8")).get("catalogHash") == catalog_hash
+        for other in (core.DATA / "assets/installed").glob("*/*/asset_manifest.json"))
+    removed_recovered = False
+    if not still_used:
+        recovered = core.DATA / "assets/recovered" / catalog_hash
+        if recovered.is_dir():
+            shutil.rmtree(recovered)
+            removed_recovered = True
+    return dict(id=identity, packId=pack_id, version=version, displayName=display,
+                removedRecovered=removed_recovered)
 
 
 def load_installed():
@@ -47,6 +130,10 @@ def import_pack(data):
             manifest = json.loads(archive.read("asset_manifest.json"))
             if manifest.get("schemaVersion") != 1:
                 raise ValueError("资产包格式版本需要适配")
+            name = data.get("name") if isinstance(data, dict) else None
+            if isinstance(name, str) and name.strip():
+                manifest["displayName"] = name.strip()[:80]
+            manifest["importedAt"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
             pack_id, version = str(manifest["packId"]), str(manifest["version"])
             if not all(re.fullmatch(r"[A-Za-z0-9_.-]{1,70}", value) and value not in (".", "..") for value in (pack_id, version)):
                 raise ValueError("资产包名称或版本无效")
@@ -97,7 +184,8 @@ def import_pack(data):
         load_installed()
         return dict(id=destination.relative_to(core.DATA / "assets").as_posix(), packId=pack_id,
                     version=version, auditedComponents=count, weapons=len(catalog["weapons"]),
-                    sourceSHA256=source_hash)
+                    sourceSHA256=source_hash, displayName=manifest.get("displayName", pack_id),
+                    importedAt=manifest["importedAt"])
     finally:
         if stage.exists():
             # stage is a UUID child created by this import in the data directory.
