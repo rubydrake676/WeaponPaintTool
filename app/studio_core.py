@@ -413,6 +413,16 @@ def validate_project(project, *, available_weapons=None, image_hashes=None):
         if not isinstance(layer, dict) or layer.get("layerId") in ids:
             raise ValueError("图层身份重复或无效")
         ids.add(layer.get("layerId"))
+        pending = layer.get("migrationPending")
+        if (isinstance(pending, dict) and not pending.get("coverage")
+                and layer.get("coverageMode") not in ("quads", "faces")
+                and layer.get("kind") in ("decal", "text", "emission")
+                and layer.get("imageHash")
+                and layer.get("projection", {}).get("type") in ("plane", "surface", "cylinder")
+                and not layer.get("brush", {}).get("stamps")):
+            # Spatial projection layers are recomputed from the new parts and
+            # have no face selection to review; an old surface-change note is stale.
+            layer.pop("migrationPending", None)
         if layer.get("coverageMode") == "faces":
             validate_face_mask(layer)
         if layer.get("kind") not in ("fill", "decal", "text", "emission", "brush", "stroke", "baseImage"):
@@ -1907,12 +1917,19 @@ def migration(project, target_pack, component_remap):
             for identity in layer.get("coverage", {}):
                 if identity not in remapped_coverage and not same_surface(identity):
                     coverage_pending.append(identity)
+        spatial_whole = (layer.get("coverageMode") not in ("quads", "faces")
+                         and layer.get("kind") in ("decal", "text", "emission")
+                         and layer.get("imageHash")
+                         and layer.get("projection", {}).get("type") in ("plane", "surface", "cylinder")
+                         and not layer.get("brush", {}).get("stamps"))
         anchors = {k for stamp in layer.get("brush", {}).get("stamps", ())
                    for k in (stamp["partId"], *stamp.get("additionalPartIds", ()))}
         if anchor := layer.get("anchor", {}).get("instanceId"):
             anchors.add(anchor)
         for identity in sorted(anchors):
             if identity in anchors_remapped:
+                continue
+            if spatial_whole and identity in new_parts:
                 continue
             if identity not in merged_targets and not same_surface(identity) and identity not in pending:
                 pending.append(identity)
