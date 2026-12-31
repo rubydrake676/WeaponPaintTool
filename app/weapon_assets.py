@@ -1,6 +1,7 @@
 """Native Unit geometry, semantic components and exact quad coverage."""
 from pathlib import Path
 from collections import Counter, defaultdict
+from functools import lru_cache
 import math
 import re
 import struct
@@ -28,6 +29,14 @@ DIRECTIONS = {
     "foregrip": [.9, 0, -1], "muzzle": [1, 0, .1], "underbarrel": [.8, 0, -1],
     "backpack": [-1, 0, .7], "shell": [0, 0, 0], "pin": [.5, 0, 1],
     "slide": [0, 0, 1], "cylinder": [1, 0, .5],
+    "rear_shell": [-1, 0, 0], "side_panel": [-.9, 0, .58], "side_module": [.5, 0, 1],
+    "front_shroud": [1, 0, .25], "front_core": [1, 0, -.24], "front_trim": [1, 0, .04],
+    "lower_link": [0, 0, -1], "trigger_guard": [.2, 0, -1], "top_mount": [0, 0, 1],
+    "upper_cap": [0, 0, 1], "lower_cap": [0, 0, -1], "upper_tip": [0, 0, 1],
+    "mid_band": [.85, 0, .64], "shaft": [0, 0, -1], "handle": [-1, 0, 0],
+    "guard": [1, 0, .08], "trim_set": [1, 0, 0], "wing_set": [1, 0, 0],
+    "belts": [1, 0, 0], "upper_cover": [0, 0, 1], "clip": [1, 0, -.12],
+    "iron_rear": [-.5, 0, 1], "iron_front": [.5, 0, 1], "holster": [1, 0, 0],
 }
 
 
@@ -60,6 +69,36 @@ def attribute_array(parsed, mesh, group_index, item, dtype, count):
                       strides=(layout["stride"], np.dtype(dtype).itemsize))
 
 
+def group_indices(parsed, mesh, group_index):
+    layout = parsed["layouts"][mesh["layout"]]
+    group = mesh["groups"][group_index]
+    dtype = np.dtype("<u2" if layout["indexType"] == 0 else "<u4")
+    return np.frombuffer(parsed["gpu"], dtype=dtype, count=group[4],
+                         offset=layout["iOff"] + group[3] * dtype.itemsize).reshape(-1, 3)
+
+
+def native_positions(parsed, refs):
+    """Read the POSITION values seen by the vertex shader, before skinning."""
+    result = np.empty((len(refs), 3, 3), dtype=np.float32)
+    for mesh_id, group_id in np.unique(refs[:, :2], axis=0):
+        mesh = parsed["meshes"][mesh_id]
+        layout = parsed["layouts"][mesh["layout"]]
+        item = next(item for item in layout["items"] if item["type"] == 0)
+        if item["format"] != 2:
+            raise ValueError("该资源的位置编码需要新增适配")
+        vertices = attribute_array(parsed, mesh, group_id, item, "<f4", 3)
+        selected = (refs[:, 0] == mesh_id) & (refs[:, 1] == group_id)
+        indices = group_indices(parsed, mesh, group_id)
+        result[selected] = vertices[indices[refs[selected, 2]]]
+    return result
+
+
+def optical_guard(parsed, coverage):
+    """Only native lens faces keep their draw slots. The housing clips per pixel."""
+    return {(row["mesh"], row["group"]): np.asarray(row["roles"]) == "lens"
+            for row in coverage if "lens" in row["roles"]}
+
+
 def read_group_normals(parsed, mesh, group_index, bone_list):
     layout = parsed["layouts"][mesh["layout"]]
     group = mesh["groups"][group_index]
@@ -85,10 +124,7 @@ def read_group_normals(parsed, mesh, group_index, bone_list):
     normals = normals @ np.linalg.inv(transform)
     normals = normals @ DISPLAY_BASIS.T
     normals /= np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-20)
-    step = 2 if layout["indexType"] == 0 else 4
-    indices = np.frombuffer(parsed["gpu"], dtype="<u2" if step == 2 else "<u4", count=group[4],
-                            offset=layout["iOff"] + group[3] * step).reshape(-1, 3)
-    return normals[indices].astype(np.float32)
+    return normals[group_indices(parsed, mesh, group_index)].astype(np.float32)
 
 
 def is_render_mesh(mesh, bone_list):
@@ -156,8 +192,7 @@ def read_group(parsed, mesh, group_index, bone_list, *, skin_names=True):
         uvs = np.ndarray((group[2], 2), dtype="<f2" if step == 2 else "<f4", buffer=parsed["gpu"],
                          offset=layout["vOff"] + group[1] * layout["stride"] + uv_item["offset"],
                          strides=(layout["stride"], step)).astype(np.float32)
-    indices = np.frombuffer(parsed["gpu"], dtype="<u2" if layout["indexType"] == 0 else "<u4",
-                            count=group[4], offset=layout["iOff"] + group[3] * (2 if layout["indexType"] == 0 else 4)).reshape(-1, 3)
+    indices = group_indices(parsed, mesh, group_index)
     if indices.size and int(indices.max()) >= len(positions):
         raise ValueError("原生索引超出顶点范围")
     transform_index = struct.unpack_from("<I", mesh["raw"], 48)[0]
@@ -361,18 +396,28 @@ def explosion_layout(parts, gap=None):
     """Place XZ bounds on fixed role rays while retaining Y, rotation and scale."""
     if not parts:
         return {}
-    anchor = next((part for part in parts if part["role"] in ("receiver", "shell", "backpack")), parts[0])
-    anchor_box = np.asarray(anchor["bounds"], dtype=float)
+    # Preview, layer edits and export repeatedly ask for the same layout. Cache
+    # only immutable box coordinates, never project objects or model arrays.
+    boxes = tuple((p["role"], tuple(p["bounds"][0]), tuple(p["bounds"][1]),
+                   tuple(p.get("workspaceOffset", (0., 0., 0.)))) for p in parts)
+    return {p["instanceId"]: list(move) for p, move in zip(parts, _layout_deltas(boxes, gap), strict=True)}
+
+
+@lru_cache(maxsize=512)
+def _layout_deltas(boxes, gap):
+    anchor = next((i for i, row in enumerate(boxes) if row[0] in ("receiver", "shell", "backpack")), 0)
+    # These are display positions. Baking and mounting use unmodified native bounds.
+    anchor_box = np.asarray(boxes[anchor][1:3], dtype=float) + boxes[anchor][3]
     span = float(np.max(anchor_box[1] - anchor_box[0]))
     gap = gap if gap is not None else max(.006, span * .055)
-    results = {anchor["instanceId"]: [0., 0., 0.]}
+    results = [(0., 0., 0.)] * len(boxes)
     placed = [(anchor_box.mean(0), (anchor_box[1] - anchor_box[0]) / 2)]
-    for part in parts:
-        if part is anchor:
+    for i, (role, minimum, maximum, translation) in enumerate(boxes):
+        if i == anchor:
             continue
-        bounds = np.asarray(part["bounds"], dtype=float)
+        bounds = np.asarray((minimum, maximum), dtype=float) + translation
         center, half = bounds.mean(0), (bounds[1] - bounds[0]) / 2
-        direction = np.asarray(DIRECTIONS.get(part["role"], [.7, 0, .7]), dtype=float)
+        direction = np.asarray(DIRECTIONS.get(role, [.7, 0, .7]), dtype=float)
         if np.linalg.norm(direction) < 1e-10:
             direction = center - anchor_box.mean(0)
             direction[1] = 0
@@ -401,6 +446,6 @@ def explosion_layout(parts, gap=None):
                 distance = upper + gap * .01
         delta = direction * distance
         delta[1] = 0
-        results[part["instanceId"]] = delta.tolist()
+        results[i] = tuple(delta.tolist())
         placed.append((center + delta, half))
-    return results
+    return tuple(results)

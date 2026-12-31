@@ -33,6 +33,48 @@ def pack_bc1(values):
     output["first"], output["second"], output["indices"] = first, second, packed
     return output
 
+
+def artwork_bc1(values):
+    """Try a pair of actual texel colors when the RGB bounding box mixes unrelated hues."""
+    result = pack_bc1(values)
+    selected = np.flatnonzero(np.any(values.max(axis=1) - values.min(axis=1) > 1/255, axis=1))
+    if not len(selected):
+        return result
+    pixels = values[selected].astype(np.float32, copy=False)
+    row = np.arange(len(pixels))
+    def farthest(point):
+        return pixels[row, ((pixels - point[:, None]) ** 2).sum(2).argmax(1)]
+
+    def rgb565(rgb):
+        r, g, b = np.rint(rgb * (31, 63, 31)).astype(np.uint16).T
+        return (r << 11) | (g << 5) | b
+
+    def palette(a, b):
+        def decode(code):
+            r, g, blue = code >> 11, (code >> 5) & 63, code & 31
+            return np.stack(((r << 3) | (r >> 2), (g << 2) | (g >> 4), (blue << 3) | (blue >> 2)), axis=1)
+        first, last = decode(a), decode(b)
+        return np.stack((first, last, (2*first + last)//3, (first + 2*last)//3), axis=1).astype(np.float32)
+
+    a = farthest(pixels.mean(1))
+    b = farthest(a)
+    qa, qb = rgb565(a), rgb565(b)
+    first, last = np.maximum(qa, qb), np.minimum(qa, qb)
+    original = result[selected]
+    shifts = np.arange(16, dtype=np.uint32) * 2
+    indices = (original["indices"][:, None] >> shifts) & 3
+    target = pixels * 255
+    prior = palette(original["first"], original["second"])[row[:, None], indices]
+    prior_error = ((target - prior) ** 2).sum(axis=(1, 2))
+    errors = ((target[:, :, None] - palette(first, last)[:, None]) ** 2).sum(axis=3)
+    best = errors.argmin(axis=2)
+    use = (first > last) & (errors.min(axis=2).sum(axis=1) < prior_error)
+    ids = selected[use]
+    result["first"][ids] = first[use]
+    result["second"][ids] = last[use]
+    result["indices"][ids] = (best[use].astype(np.uint32) << shifts).sum(axis=1, dtype=np.uint32)
+    return result
+
 def quantize_bc4(channel):
     return np.rint(blocks(channel[:, :, None])[:, :, 0] * 255).astype(np.uint8)
 
@@ -66,10 +108,11 @@ def prepare_mip(pixels, fmt):
         return (quantize_bc4(pixels[:, :, 0]), quantize_bc4(pixels[:, :, 1]))
     raise ValueError(f"Unsupported sample texture format {fmt}")
 
-def pack_range(prepared, fmt, start, stop):
+def pack_range(prepared, fmt, start, stop, artwork=False):
     """按块区间编码；整段调用时输出与 encode_mip 完全一致。"""
     if fmt == 71:
-        return pack_bc1(prepared[0][start:stop]).tobytes()
+        colors = prepared[0][start:stop]
+        return (artwork_bc1(colors) if artwork else pack_bc1(colors)).tobytes()
     if fmt == 77:
         color = np.frombuffer(pack_bc1(prepared[1][start:stop]).tobytes(), dtype=np.uint8).reshape(-1, 8)
         return np.concatenate([pack_bc4(prepared[0][start:stop]), color], axis=1).tobytes()

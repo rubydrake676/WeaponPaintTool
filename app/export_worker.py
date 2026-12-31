@@ -26,7 +26,6 @@ def main():
         core.atomic_write(folder / "status.json", core.json_bytes(state))
 
     try:
-        cancelled()
         result = weapon_export.execute(request, Path(request["output"]), progress, cancelled)
         state.update(state="complete", stage="complete", message="MOD 安装包已生成并通过独立回读", progress=1, result=result)
     except InterruptedError as error:

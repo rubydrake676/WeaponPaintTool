@@ -35,9 +35,26 @@ export function rebindAmmoLayer(layer, part) {
       p.radius *= sx;
       p.axis = 'auto';
     } else {
-      p.normal = new THREE.Vector3(...p.normal).applyMatrix3(new THREE.Matrix3().getNormalMatrix(world)).normalize().toArray();
+      const n = new THREE.Vector3(...p.normal).applyMatrix3(new THREE.Matrix3().getNormalMatrix(world));
+      if (p.type === 'surface') {
+        const sz = 1 / Math.max(n.length(), 1e-12), { profiles } = p.fit;
+        for (let i = 0; i < profiles.length; i += 4) {
+          const scale = i < profiles.length / 2 ? sx : sy;
+          for (const [j, a, b] of [[1, .5, Math.sqrt(3) / 2], [2, Math.sqrt(3) / 2, .5]]) {
+            const gap = a * profiles[i + 3] + b * profiles[i] - profiles[i + j];
+            profiles[i + j] = a * profiles[i + 3] * scale + b * profiles[i] * sz - gap * Math.min(scale, sz);
+          }
+          profiles[i] *= sz; profiles[i + 3] *= scale;
+        }
+        p.fit.range = p.fit.range.map((x, i) => x * (i % 2 ? sy : sx));
+        p.fit.relief *= sz; p.fit.reach *= sz;
+        if (p.fit.frontLimit != null) p.fit.frontLimit *= sz;
+        if (p.fit.eye) p.fit.eye = p.fit.eye.map((x, i) => x * [sx, sy, sz][i]);
+      }
+      p.normal = n.normalize().toArray();
     }
-    p.width *= sx; p.height *= sy; p.depth *= Math.max(sx, sy);
+    p.width *= sx; p.height *= sy;
+    if (p.type !== 'surface') p.depth *= Math.max(sx, sy);
     result.placement.x = (result.placement.x || 0) * sx; result.placement.y = (result.placement.y || 0) * sy;
     result.anchor = { instanceId: part.instanceId, localPosition: new THREE.Vector3(...p.origin).applyMatrix4(current.clone().invert()).toArray(),
       assembledTransform: structuredClone(part.assembledTransform) };

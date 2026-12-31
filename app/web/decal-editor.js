@@ -1,8 +1,10 @@
 import * as THREE from 'three';
+import { containsFace } from './face-selection.js';
+import { guideSections, surfacePoint as unfoldPoint, surfaceUV } from './surface-fit.js';
 
 export class DecalEditor {
-  constructor({ canvas, viewport, camera, controls, layer, meshes, applies, displayAnchor, begin, change, end }) {
-    Object.assign(this, { canvas, viewport, camera, controls, layer, meshes, applies, displayAnchor, begin, change, end });
+  constructor({ canvas, viewport, camera, controls, layer, meshes, applies, displayAnchor, surfaceHit, moveSurface, begin, change, end }) {
+    Object.assign(this, { canvas, viewport, camera, controls, layer, meshes, applies, displayAnchor, surfaceHit, moveSurface, begin, change, end });
     this.guides = document.querySelector('#decal-guides');
     this.handles = document.querySelector('#decal-handles');
     this.actions = document.querySelector('#decal-actions');
@@ -38,7 +40,7 @@ export class DecalEditor {
         origin.addScaledVector(anchor.userData.delta, anchor.userData.explosionFactor ?? this.distance ?? 0);
       }
     }
-    const cylinder = p.type === 'cylinder';
+    const cylinder = p.type === 'cylinder', surface = p.type === 'surface';
     const axisOrigin = origin.clone();
     const radialU = u.clone(), radialNormal = normal.clone();
     if (cylinder) {
@@ -53,14 +55,22 @@ export class DecalEditor {
     const up = v.clone().multiplyScalar(Math.cos(angle)).addScaledVector(u, -Math.sin(angle));
     const width = Math.min(p.width * (placement.scale || 1), cylinder ? 2 * Math.PI * p.radius : Infinity);
     const height = p.height * (placement.scale || 1);
+    const guides = surface && guideSections(p.fit, placement.x || 0, placement.y || 0);
+    const view = this.camera.position.clone().sub(axisOrigin).normalize();
+    const eye = surface && new THREE.Vector3(view.dot(u), view.dot(v), view.dot(normal));
     const surfacePoint = (x, y) => {
-      if (!cylinder) return origin.clone().addScaledVector(right, x).addScaledVector(up, y);
+      if (!cylinder && !surface) return origin.clone().addScaledVector(right, x).addScaledVector(up, y);
       const arc = (placement.x || 0) + x * Math.cos(angle) - y * Math.sin(angle);
       const axial = (placement.y || 0) + x * Math.sin(angle) + y * Math.cos(angle);
+      if (surface) {
+        const local = unfoldPoint(p.fit, arc, axial, guides, eye);
+        return axisOrigin.clone().addScaledVector(u, local.x).addScaledVector(v, local.y).addScaledVector(normal, local.z);
+      }
       return axisOrigin.clone().addScaledVector(radialU, p.radius * Math.sin(arc / p.radius))
         .addScaledVector(radialNormal, p.radius * Math.cos(arc / p.radius)).addScaledVector(v, axial);
     };
-    return { origin, u, v, normal, right, up, width, height, surfacePoint, cylinder, axisOrigin, radialU, radialNormal,
+    if (surface) origin.copy(surfacePoint(0, 0));
+    return { origin, u, v, normal, right, up, width, height, surfacePoint, cylinder, surface, axisOrigin, radialU, radialNormal,
       radius: p.radius };
   }
 
@@ -100,7 +110,7 @@ export class DecalEditor {
     context.strokeStyle = '#fff'; context.lineWidth = 3; context.stroke();
     context.strokeStyle = this.crop ? '#b86a36' : '#526baf'; context.lineWidth = 1.5;
     context.setLineDash(this.crop ? [6, 4] : []); context.stroke(); context.setLineDash([]);
-    const midpoint = frame.cylinder ? this.project(frame.surfacePoint(0, frame.height / 2), rect) : this.points[0].clone().add(this.points[1]).multiplyScalar(.5);
+    const midpoint = this.project(frame.surfacePoint(0, frame.height / 2), rect);
     const center = this.project(frame.origin, rect);
     const direction = midpoint.clone().sub(center).normalize();
     const rotate = midpoint.clone().addScaledVector(direction, 27);
@@ -117,9 +127,13 @@ export class DecalEditor {
     document.querySelector('#crop-image').classList.toggle('active', this.crop);
     document.querySelector('#decal-action-name').textContent = this.crop ? '拖动边角裁剪' : layer.name;
     const depth = document.querySelector('#decal-depth');
-    if (document.activeElement !== depth) depth.value = Number((layer.projection.depth * 1000).toFixed(2));
     const fullwrap = document.querySelector('#decal-fullwrap');
-    if (fullwrap) fullwrap.checked = layer.projection.wrap !== false;
+    depth.closest('label').hidden = fullwrap.closest('label').hidden = frame.surface || frame.cylinder || layer.coverageMode === 'faces';
+    document.querySelector('#view-decal').hidden = !frame.surface;
+    if (!frame.surface && !frame.cylinder) {
+      if (document.activeElement !== depth) depth.value = Number((layer.projection.depth * 1000).toFixed(2));
+      fullwrap.checked = layer.projection.wrap !== false;
+    }
   }
 
   cylinderCoordinates(event, frame) {
@@ -130,11 +144,7 @@ export class DecalEditor {
     const hit = this.ray.intersectObjects(targets, false)[0];
     if (!hit || !this.applies(layer, hit.object.userData.part)) return null;
     const part = hit.object.userData.part;
-    const identity = part.paintSourceId || part.instanceId;
-    if (layer.coverageMode === 'quads' && !(layer.coverage?.[identity] || []).some(index => {
-      const quad = part.quads[index];
-      return quad && (quad[0] === hit.faceIndex || quad[1] === hit.faceIndex);
-    })) return null;
+    if (!containsFace(layer, part, hit.faceIndex)) return null;
     const relative = hit.point.clone().sub(frame.axisOrigin);
     return { x: frame.radius * Math.atan2(relative.dot(frame.radialU), relative.dot(frame.radialNormal)),
       y: relative.dot(frame.v) };
@@ -180,14 +190,25 @@ export class DecalEditor {
 
   down(event, handle) {
     const layer = this.layer();
-    if (this.interactive === false || this.drag || event.button !== 0 || event.altKey || !layer?.imageHash) return;
-    let frame = this.frame(layer), polar = null;
+    if (this.interactive === false || this.drag || event.button !== 0 || event.altKey || !layer?.imageHash || layer.enabled === false) return;
+    let frame = this.frame(layer), polar = null, grab = null;
     if (handle === 'move') {
-      if (frame.cylinder) {
-        polar = this.cylinderCoordinates(event, frame);
-        if (!polar) return;
-        const x = this.wrappedArc(polar.x - (layer.placement.x || 0), frame.radius);
-        const y = polar.y - (layer.placement.y || 0), angle = THREE.MathUtils.degToRad(layer.placement.angle || 0);
+      if (frame.surface || frame.cylinder) {
+        if (frame.surface) {
+          const hit = this.surfaceHit(event, layer);
+          if (!hit) return;
+          const f = this.frame(layer, false);
+          const d = hit.origin.clone().sub(f.axisOrigin), n = hit.normal;
+          grab = surfaceUV(layer.projection.fit, d.dot(f.u), d.dot(f.v), d.dot(f.normal),
+            n.dot(f.u), n.dot(f.v), n.dot(f.normal));
+          if (!grab) return;
+          grab.x -= layer.placement.x || 0; grab.y -= layer.placement.y || 0;
+        } else {
+          polar = this.cylinderCoordinates(event, frame);
+          if (!polar) return;
+        }
+        const x = grab ? grab.x : this.wrappedArc(polar.x - (layer.placement.x || 0), frame.radius);
+        const y = grab ? grab.y : polar.y - (layer.placement.y || 0), angle = THREE.MathUtils.degToRad(layer.placement.angle || 0);
         if (Math.abs(Math.cos(angle) * x + Math.sin(angle) * y) > frame.width / 2 ||
             Math.abs(-Math.sin(angle) * x + Math.cos(angle) * y) > frame.height / 2) return;
       } else if (!this.contains(event)) return;
@@ -199,7 +220,7 @@ export class DecalEditor {
     const enabled = this.controls.enabled;
     this.controls.enabled = false;
     this.drag = { handle, frame, point: planarPoint || this.screenPoint(event, frame), screen: !planarPoint,
-      polar, lastPolar: polar, arc: 0, enabled, pointerId: event.pointerId,
+      grab, polar, lastPolar: polar, arc: 0, enabled, pointerId: event.pointerId,
       before: structuredClone(this.layer()), x: event.clientX, y: event.clientY, moved: false };
     event.target.setPointerCapture(event.pointerId);
     this.capture = event.target;
@@ -212,6 +233,14 @@ export class DecalEditor {
     if (Math.hypot(event.clientX - drag.x, event.clientY - drag.y) < 2 && !drag.moved) return;
     const layer = this.layer();
     const before = drag.before, frame = drag.frame;
+    if (drag.grab) {
+      const hit = this.surfaceHit(event, layer);
+      if (!hit) return;
+      this.moveSurface(layer, hit, drag.grab);
+      drag.moved = true;
+      this.change();
+      return;
+    }
     if (drag.polar) {
       const current = this.cylinderCoordinates(event, frame);
       if (!current) return;

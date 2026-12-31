@@ -17,10 +17,6 @@ LOCK = threading.RLock()
 JOBS = {}
 
 
-def staging_path(identity):
-    return core.DATA / "tmp" / ("export-" + identity)
-
-
 def job_state(identity):
     try:
         return json.loads((core.DATA / "jobs" / identity / "status.json").read_text(encoding="utf-8"))
@@ -28,17 +24,11 @@ def job_state(identity):
         return {}
 
 
-def discard_work(state):
-    """Drop the staging copy and the empty reserved version directory of an aborted job."""
-    work, output = state.get("work"), state.get("output")
-    if work:
-        shutil.rmtree(Path(work), ignore_errors=True)
-    if output:
-        for folder in (Path(output), Path(output).parent):
-            try:
-                folder.rmdir()
-            except OSError:
-                break
+def discard_work(identity):
+    """Remove this job's temporary data, including an interrupted ZIP handoff."""
+    work = core.export_staging(identity)
+    shutil.rmtree(work, ignore_errors=True)
+    (core.EXPORT_ROOT / ("." + work.name + ".pending")).unlink(missing_ok=True)
 
 
 def purge_staging():
@@ -48,38 +38,37 @@ def purge_staging():
         return
     for path in root.glob("export-*"):
         identity = path.name[len("export-"):]
-        if identity in JOBS:
+        if identity in JOBS or len(identity) != 32 or any(ch not in "0123456789abcdef" for ch in identity):
             continue
         state = job_state(identity)
         if state.get("state") == "running" and time.time() - state.get("updatedAt", 0) < 3600:
             continue
-        shutil.rmtree(path, ignore_errors=True)
+        discard_work(identity)
 
 
 def start(data):
     project = copy.deepcopy(data["project"])
     core.validate_project(project)
-    plan = export_plan(project, data.get("scope", "current"))
+    plan = export_plan(project, data.get("scope", "current"), data.get("excludedSharedUnits", ()),
+                       data.get("repairCollapsedUV", False))
     if not plan["canExport"]:
         raise ValueError("\n".join(row["message"] for row in plan["issues"]) or "请选择导出目标")
     package_name(data.get("packageName"))
     core.autosave(project)
     purge_staging()
     with LOCK:
-        folder = core.EXPORT_ROOT / core.safe_name(project["name"])
-        root = core.reserve_version(folder, prefix="V")
         identity = uuid.uuid4().hex
         job = core.DATA / "jobs" / identity
         job.mkdir(parents=True)
-        staging = staging_path(identity)
+        staging = core.export_staging(identity)
         staging.mkdir(parents=True)
-        # The worker builds every intermediate file in `staging`; only the finished archive reaches `root`.
         request = dict(project=project, scope=plan["scope"], preview=data.get("preview"),
                        previewRevision=data.get("previewRevision"), packageName=data.get("packageName"),
-                       output=str(staging), destination=str(root), jobId=identity)
+                       excludedSharedUnits=plan["excludedSharedUnits"], repairCollapsedUV=plan["repairCollapsedUV"],
+                       output=str(staging), jobId=identity)
         core.atomic_write(job / "request.json", core.json_bytes(request))
         state = dict(jobId=identity, state="running", stage="queued", message="已记录当前工程，正在准备导出", progress=0,
-                     startedAt=time.time(), projectRevision=project["revision"], output=str(root),
+                     startedAt=time.time(), projectRevision=project["revision"], output=str(core.EXPORT_ROOT),
                      work=str(staging))
         core.atomic_write(job / "status.json", core.json_bytes(state))
         reports = core.DATA / "reports" / identity
@@ -118,7 +107,7 @@ def snapshot(identity=None):
         if state["state"] == "running" and (owned is None or owned[0].poll() is not None):
             state.update(state="interrupted", message="导出进程已中断，可以用当前工程重新导出", finishedAt=time.time())
             core.atomic_write(path, core.json_bytes(state))
-            discard_work(state)
+            discard_work(identity)
         if owned and owned[0].poll() is not None:
             owned[1].close()
             JOBS.pop(identity, None)
@@ -149,5 +138,5 @@ def shutdown():
         log.close()
         state = job_state(identity)
         if state.get("state") != "complete":
-            discard_work(state)
+            discard_work(identity)
 

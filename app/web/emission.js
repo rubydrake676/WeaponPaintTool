@@ -5,6 +5,31 @@ export const DEFAULT_LIGHT = Object.freeze({
   period: 3, phase: 0, speed: .6, width: .25, direction: 'frontToBack'
 });
 
+// Both renderers multiply a mask-free white light by the current image
+// pixel. Preserve that representation for portable projects.
+export function imageLightMode(light) {
+  if (!light?.enabled) return 'off';
+  return light.regions?.length || light.maskHash || (light.color || '#ffffff').toLowerCase() !== '#ffffff'
+    ? 'custom' : 'original';
+}
+
+export function originalImageLight(light) {
+  const { color, regions, maskHash, customColors, ...effect } = light;
+  const saved = customColors || (regions || maskHash || (color && color.toLowerCase() !== '#ffffff')
+    ? { color, ...(regions ? { regions } : {}), ...(maskHash ? { maskHash } : {}) } : null);
+  return { ...effect, enabled: true, color: '#ffffff', ...(saved ? { customColors: saved } : {}) };
+}
+
+export function customImageLight(light) {
+  const { customColors, ...effect } = light;
+  return { ...effect, ...customColors, enabled: true };
+}
+
+export function regionColorMode(region) {
+  if (!region.useImageColor) return 'solid';
+  return region.color.toLowerCase() === '#ffffff' ? 'original' : 'tint';
+}
+
 export function hasBrush(layer) {
   return layer.kind === 'stroke' || layer.kind === 'emission' && Boolean(layer.brush);
 }

@@ -21,6 +21,7 @@ import weapon_baker as baker
 import weapon_export
 import export_jobs
 import asset_management
+import patch_import
 import stock_assets
 
 HOST = "127.0.0.1"
@@ -129,15 +130,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
         try:
             if path == "/api/health":
                 result = dict(version=core.VERSION, closing=self.server.closing, pid=os.getpid(), dataDirectory=str(core.DATA))
+                # The Windows launcher reads this response with WebClient's
+                # system code page. Escape Unicode in this handshake only so
+                # a multibyte path cannot consume a JSON backslash or quote.
+                return self.send(200, json.dumps(result, ensure_ascii=True, separators=(",", ":")).encode("ascii"))
             elif path == "/api/stock-status":
-                result = dict(ready=bool(core.PACK_HASH))
+                result = stock_assets.status()
             elif path == "/api/catalog":
-                pack_hash = urllib.parse.parse_qs(parsed.query).get("packHash", [core.PACK_HASH])[0]
-                root = core.BUILTIN if pack_hash == core.PACK_HASH else core.inside(core.DATA / "assets/recovered", pack_hash)
-                catalog = core.CATALOG if root == core.BUILTIN else core.read_catalog(root)
-                result = dict(version=core.VERSION, categories=catalog["categories"], weapons=catalog["weapons"], packHash=pack_hash)
+                with core.LOCK:
+                    pack_hash = urllib.parse.parse_qs(parsed.query, keep_blank_values=True).get("packHash", [core.PACK_HASH])[0]
+                    catalog = core.workbench_catalog(pack_hash)
+                    result = dict(version=core.VERSION, categories=catalog["categories"], weapons=catalog["weapons"], packHash=pack_hash)
             elif path == "/api/recovery":
-                result = core.restore()
+                result = core.recovery_status() if parsed.query == "details=1" else core.restore()
             elif path == "/api/library":
                 result = core.library()
             elif path == "/api/projects":
@@ -147,23 +152,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 result = export_jobs.snapshot(urllib.parse.parse_qs(parsed.query).get("jobId", [None])[0])
             elif path == "/api/asset-packs":
                 result = asset_management.list_packs()
-            elif path.startswith("/native-materials/"):
-                parts = path.split("/")
-                pack_hash = parts[2]
-                if len(parts) != 4 or len(pack_hash) != 64 or any(character not in "0123456789abcdef" for character in pack_hash):
-                    raise ValueError("资产锁无效")
-                root = core.BUILTIN if pack_hash == core.PACK_HASH else core.DATA / "assets/recovered" / pack_hash
-                target = core.inside(root / "preview", parts[3])
-                self.send(200, target.read_bytes(), mimetypes.guess_type(target)[0] or "application/octet-stream")
-                return
-            elif path.startswith("/models/"):
-                parts = path.split("/")
-                pack_hash = parts[2]
-                if len(pack_hash) != 64 or any(character not in "0123456789abcdef" for character in pack_hash):
-                    raise ValueError("资产锁无效")
-                root = core.BUILTIN if pack_hash == core.PACK_HASH else core.DATA / "assets/recovered" / pack_hash
-                target = core.inside(root / "models", parts[3])
-                self.send(200, target.read_bytes(), "application/octet-stream")
+            elif path.startswith(("/native-materials/", "/models/")):
+                _, kind, pack_hash, name = path.split("/", 3)
+                root = core.pack_by_hash(pack_hash)
+                folder = "preview" if kind == "native-materials" else "models"
+                target = core.inside(root / folder, name)
+                content = mimetypes.guess_type(target)[0] if kind == "native-materials" else None
+                self.send(200, target.read_bytes(), content or "application/octet-stream")
                 return
             elif path.startswith("/images/"):
                 target = core.image_path(path.split("/")[-1].split(".")[0])
@@ -171,9 +166,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return
             elif path.startswith("/cache/") or path.startswith("/download/"):
                 relative = path[1:] if path.startswith("/cache/") else path[len("/download/"):]
-                if path.startswith("/download/") and not relative.startswith(("mods/", "projects/", "backups/")):
-                    raise ValueError("文件下载范围无效")
-                target = core.inside(core.INSTALL, relative) if relative.startswith("mods/") else core.inside(core.DATA, relative)
+                folder, _, name = relative.partition("/")
+                if path.startswith("/download/"):
+                    if folder not in ("mod", "mods", "projects", "backups"):
+                        raise ValueError("文件下载范围无效")
+                    base = core.INSTALL if folder in ("mod", "mods") else core.DATA
+                    target = core.inside(base / folder, name)
+                    if folder == "mod" and (target.parent != core.EXPORT_ROOT or target.suffix.lower() != ".zip"):
+                        raise ValueError("文件下载范围无效")
+                else:
+                    target = core.inside(core.DATA / "cache", name)
                 self.send(200, target.read_bytes(), mimetypes.guess_type(target)[0] or "application/octet-stream")
                 return
             else:
@@ -192,8 +194,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", "0"))
             if not 0 < length <= 512 * 1024 * 1024:
                 raise ValueError("请求内容过大或为空")
-            data = json.loads(self.rfile.read(length))
             path = urllib.parse.urlparse(self.path).path
+            if path == "/api/import-video":
+                if self.headers.get_content_type() != "application/octet-stream":
+                    raise ValueError("视频画面格式无效")
+                return self.send(200, core.json_bytes(core.import_video(self.rfile, length)))
+            data = json.loads(self.rfile.read(length))
             if path == "/api/assembly":
                 result = core.assembly(data["project"], data.get("weaponId"))
             elif path == "/api/preview":
@@ -215,7 +221,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             elif path == "/api/text":
                 result = core.text_image(data)
             elif path == "/api/export-plan":
-                result = weapon_export.export_plan(data["project"], data.get("scope", "current"))
+                result = weapon_export.export_plan(data["project"], data.get("scope", "current"), data.get("excludedSharedUnits", ()),
+                                                   data.get("repairCollapsedUV", False))
             elif path == "/api/export":
                 result = export_jobs.start(data)
             elif path == "/api/export-cancel":
@@ -224,6 +231,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 result = core.migration(data["project"], data["targetPack"], data.get("componentRemap", {}))
             elif path == "/api/assets/import":
                 result = asset_management.import_pack(data)
+            elif path == "/api/import-patch":
+                result = patch_import.import_patch_data(data)
+                saved = core.save_project(result.pop("project"))
+                result.pop("catalog", None)
+                result["saved"] = saved
             elif path == "/api/prepare-stock":
                 result = stock_assets.prepare(data["gameDirectory"])
             elif path == "/api/focus":
@@ -235,6 +247,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             else:
                 raise ValueError("未知操作")
             self.send(200, core.json_bytes(result))
+        except stock_assets.PreparationError as error:
+            self.send(400, core.json_bytes(dict(error=str(error), details=error.details)))
         except Exception as error:
             import traceback
             traceback.print_exc()
@@ -248,7 +262,6 @@ def main():
     parser.add_argument("--port", type=int, default=0)
     parser.add_argument("--desktop-debug-port", type=int, default=0)
     args = parser.parse_args()
-    stock_assets.restore_existing_previews()
     asset_management.load_installed()
     (core.DATA / "tmp").mkdir(parents=True, exist_ok=True)
     os.environ["TEMP"] = str(core.DATA / "tmp")

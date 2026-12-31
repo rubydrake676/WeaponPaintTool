@@ -15,7 +15,9 @@ from weapon_assets import validate_quads
 
 
 def list_packs():
-    results = [dict(id="builtin/1", manifest=json.loads((core.BUILTIN / "asset_manifest.json").read_text(encoding="utf-8")))] if core.PACK_HASH else []
+    with core.LOCK:
+        results = [dict(id="stock/" + path.name, active=identity == core.PACK_HASH, manifest=manifest)
+                   for identity, (path, manifest) in sorted(core.STOCK_PACKS.items(), key=lambda item: item[1][0])]
     for path in (core.DATA / "assets/installed").glob("*/*/asset_manifest.json"):
         manifest = json.loads(path.read_text(encoding="utf-8"))
         results.append(dict(id=path.parent.relative_to(core.DATA / "assets").as_posix(), manifest=manifest))

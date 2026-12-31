@@ -1,5 +1,6 @@
-/data/
+﻿/data/
 /mods/
+/mod/
 /runtime/
 /build/out/
 /WeaponPaintTool.exe
@@ -10,3 +11,4 @@ __pycache__/
 *.py[cod]
 *.hd2project
 *.hd2assets
+g_body.002.png

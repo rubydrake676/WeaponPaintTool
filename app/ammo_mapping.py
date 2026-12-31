@@ -2,6 +2,7 @@
 import copy
 import math
 from compute_runtime import np
+import surface_fit
 
 
 def local_mapping(source_bounds, target_bounds):
@@ -57,7 +58,10 @@ def remap_layer(layer, part, component):
         projection["normal"] = (value/max(float(np.linalg.norm(value)),1e-12)).tolist()
         projection["width"] *= lengths["u"]
         projection["height"] *= lengths["v"]
-        projection["depth"] *= max(lengths.values())
+        if projection.get("type") == "surface":
+            surface_fit.rescale(projection["fit"], lengths["u"], lengths["v"], 1 / max(np.linalg.norm(value), 1e-12))
+        else:
+            projection["depth"] *= max(lengths.values())
         layer.setdefault("placement",{})["x"] = layer.get("placement",{}).get("x",0)*lengths["u"]
         layer["placement"]["y"] = layer["placement"].get("y",0)*lengths["v"]
     for stamp in layer.get("brush",{}).get("stamps",[]):

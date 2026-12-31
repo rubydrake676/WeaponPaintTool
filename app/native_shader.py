@@ -208,6 +208,9 @@ class ShaderRecord:
     offset: int
     raw: bytes
     name: int
+    name_offset: int
+    buffers: tuple
+    textures: dict
 
     @property
     def end(self):
@@ -216,6 +219,7 @@ class ShaderRecord:
 
 def programs(gpu):
     """Read the ordered program records while retaining their native byte offsets."""
+    definitions = {}
     begin = u32(gpu, 20)
     if u32(gpu, 8) != len(gpu) - 8 or u32(gpu, 24) != len(gpu) - 8 - begin:
         raise ValueError("原生着色器资源段长度不符")
@@ -251,17 +255,127 @@ def programs(gpu):
                 length, expected_name = struct.unpack_from("<II", gpu, head)
                 if not length:
                     continue
-                code = gpu[position:position + length]
-                block = chunks(code)
-                name = u32(gpu, position + length)
+                # Repeated stages can refer to a single bytecode definition.
+                # Every occurrence still carries a name and its own binding table.
+                if gpu[position:position + 4] == b"DXBC":
+                    offset = position
+                    code = gpu[offset:offset + length]
+                    chunks(code)
+                    position += length
+                    definitions[expected_name] = offset, code
+                elif expected_name in definitions:
+                    offset, code = definitions[expected_name]
+                    if len(code) != length:
+                        raise ValueError("共享着色器长度不一致")
+                else:
+                    raise ValueError("找不到共享着色器的程序定义")
+                name = u32(gpu, position)
                 if name != expected_name:
                     raise ValueError("原生着色器标识不匹配")
-                program[stage] = ShaderRecord(head, position, code, name)
-                cbs, resources = reflection(block[b"RDEF"])
-                end = (position + length + 4 + 7) & ~7
-                textures = sum(row[1] == 2 for row in resources.values())
-                shader_samplers = sum(row[1] == 3 for row in resources.values())
-                position = skip_padding(end + 16 * (len(cbs) + textures) + 12 * shader_samplers)
+                end = (position + 4 + 7) & ~7
+                ncb, nt, ns = (u32(gpu, head + field) for field in (16, 32, 64))
+                if end + 16 * (ncb + nt) + 12 * ns > len(gpu):
+                    raise ValueError("原生着色器绑定表越界")
+                buffers = tuple(struct.iter_unpack("<4I", gpu[end:end + ncb * 16]))
+                end += ncb * 16
+                textures = {key: slot for key, _, slot, _ in struct.iter_unpack("<4I", gpu[end:end + nt * 16])}
+                program[stage] = ShaderRecord(head, offset, code, name, position, buffers, textures)
+                end += 16 * nt + 12 * ns
+                next_stage = next((s for s in range(stage + 1, len(stages)) if u32(gpu, stages[s])), None)
+                if next_stage is None:
+                    position = skip_padding(end)
+                else:
+                    # A shared shader ID can start with zero. Advance over only
+                    # the empty stage slots before reading that four-byte ID.
+                    position = ((end + 7) & ~7) + 8 * (next_stage - stage - 1)
+                    if any(gpu[end:position]):
+                        raise ValueError("原生着色器阶段间隔无效")
             yield program
     if position != len(gpu):
         raise ValueError("原生着色器程序表尾部长度不符")
+
+
+def paint_variants(gpu):
+    """Pair each 27243501 character_emissive variant with its technique lookup.
+
+    A variant selects a block of passes. Its name is distinct from both the
+    parent material name and the names of individual DXBC stages. Only the
+    definition and its lookup key belong to the copy. Technique names, the
+    conditions that select each variant and the order of passes stay shared.
+    """
+    if len(gpu) < 48:
+        raise ValueError("绘制变体表不完整")
+    start, lookup = u32(gpu, 20), u32(gpu, 28)
+    count = u32(gpu, 44)
+    blocks = (start + 104 + 7) & ~7
+    if (u32(gpu, 36) != 44 or count != 19 or lookup < 48 + 88 * count
+            or lookup + u32(gpu, 32) != start or blocks + 16 * count > len(gpu)
+            or u32(gpu, start + 8) != count or u32(gpu, lookup + 20) != 8):
+        raise ValueError("绘制变体表与涂装模板不符")
+    techniques = (lookup + 28 + 7) & ~7
+    cursor = techniques + 8 * 24
+    if cursor > start:
+        raise ValueError("绘制变体选择表越界")
+    refs = []
+    for i in range(8):
+        n = u32(gpu, techniques + 24 * i + 16)
+        if len(refs) + n > count or cursor + n * 24 > start:
+            raise ValueError("绘制变体引用数量错误")
+        # Each technique stores all its references before its condition code.
+        records = range(cursor, cursor + 24 * n, 24)
+        refs.extend(records)
+        cursor += 24 * n + sum(u32(gpu, at + 16) for at in records)
+    if cursor != start or len(refs) != count:
+        raise ValueError("绘制变体引用表与程序段不匹配")
+    result = {}
+    for i, ref in enumerate(refs):
+        definition = 48 + 88 * i
+        key = u32(gpu, definition)
+        passes = u32(gpu, definition + 80)
+        if not key or key in result or key != u32(gpu, ref):
+            raise ValueError("绘制变体编号重复或引用不匹配")
+        if not passes or passes != u32(gpu, blocks + 16 * i):
+            raise ValueError("绘制变体与绘制程序数量不符")
+        result[key] = (definition, ref, passes)
+    return result
+
+
+def compact_stage_links(gpu, groups):
+    """Locate the six serialized back-references per program in build 27243501.
+
+    The 8 bytes *preceding* a stage's size hold a distance, not padding.
+    A definition has distance zero. A reference counts back from its local
+    name to the first DXBC. Even empty stages share an eight-byte record.
+    Derive the expected distances from the serialized records, independently
+    of the distances present in the headers.
+    """
+    empty = None
+    for group in groups:
+        if set(group) != {0, 4}:
+            raise ValueError("紧凑材质程序的阶段布局不匹配")
+        for index, count in ((0, 3), (4, 1)):
+            stage = group[index]
+            inline = stage.end == stage.name_offset
+            distance = 0 if inline else stage.name_offset - stage.offset
+            if distance < 0 or gpu[stage.offset:stage.offset + 4] != b"DXBC":
+                raise ValueError("紧凑材质缺少着色器定义")
+            yield stage.header - 8, distance, index
+            ncb, nt, ns = (u32(gpu, stage.header + field) for field in (16, 32, 64))
+            end = ((stage.name_offset + 11) & ~7) + 16 * (ncb + nt) + 12 * ns
+            start = (end + 7) & ~7
+            if empty is None:
+                empty = start
+            for step in range(1, count + 1):
+                slot = start + (step - 1) * 8
+                if gpu[slot:slot + 8] != bytes(8):
+                    raise ValueError("紧凑材质空阶段记录不匹配")
+                yield stage.header + step * 80 - 8, slot - empty, index + step
+
+
+def verify_compact_links(gpu, groups):
+    shared = 0
+    for header, expected, index in compact_stage_links(gpu, groups):
+        if struct.unpack_from("<Q", gpu, header)[0] != expected:
+            raise ValueError(f"共享着色器回指错误，阶段 {index}，偏移 {header}")
+        shared += int(index in (0, 4) and expected != 0)
+    return shared

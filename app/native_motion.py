@@ -4,6 +4,8 @@ The gameplay vertex programs already receive global_viewport from the engine.
 They carry its time through the emissive-power interpolant in the cloned
 material. The original power multiplier is replaced with the exported value 1.
 The armory programs retain their normal vertex inputs and display the mask.
+Brush and image lighting share the stock UV0 used by the base color.
+Position projection is reserved for explicit degenerate decal repair.
 """
 
 import hashlib
@@ -13,18 +15,32 @@ import struct
 
 from PIL import Image
 from compute_runtime import np
-from hashing import murmur64_hash
-from native_shader import (chunks, code_with, compile_shader, cstring, instructions, make_container,
-                           mov, operands, programs, reflection, signature, u32)
+from hashing import murmur32_hash, murmur64_hash
+import native_optics
+from weapon_assets import thin
+from native_shader import (chunks, code_with, compact_stage_links, compile_shader, cstring, instructions,
+                           make_container, mov, operands, paint_variants, programs, reflection, signature, u32,
+                           verify_compact_links)
 
 
 SURFACE_PARENT = 0x87da288c087e87e2
 EMISSION_TEMPLATE = 0x6135204a71fd3f47
 CLOCK = "global_viewport"
+# Build 27243501 omits DXBC reflection. Bind the verified time layout only
+# to this exact material. A different build must prove its own buffer layout.
+COMPACT_SURFACE_SHA256 = "12f7b6a5c2729f4e7ea777c2f764aa25513f1a55f3ff875235a6d652011b135a"
+LIGHT_TEXTURE = thin("emissive_color")
+PROJECTED_TEXTURES = {LIGHT_TEXTURE, thin("albedo"), thin("mra"), thin("normal")}
 ANIMATED = {"flow", "breathe"}
 PIXEL_CLOCK_WORD = 43
 TILE_PAD = 4
 MAX_SIZE = 4096
+MIN_LIGHT_TILE = 512
+# An opaque BC1 image is ALWAYS constant light, even if the same program
+# serves a moving BC3 mask. Leave three quantization steps below that tag.
+PHASE_START = 128 / 255
+PHASE_SPAN = 124 / 255
+STEADY_LIMIT = 254 / 255
 
 TEMP, INPUT, OUTPUT, SAMPLER, RESOURCE = 0, 1, 2, 6, 7
 LOG, MUL, RET, SAMPLE, DCL_CB, DCL_TEMPS = 47, 56, 62, 69, 89, 104
@@ -37,9 +53,35 @@ def settings_for_shader(settings):
     return ("breathe", float(settings["period"]), settings.get("phase", 0), settings.get("minimum", .2) / maximum if maximum else 0.)
 
 
+def constant_effect(effect):
+    return effect[0] == "breathe" and np.float32(effect[3]) == 1
+
+
 def atlas_for(surface):
     static = surface["emission"]
     moving = surface["animated"]
+    # Matching sweeps (e.g. a separate brush stroke on either side) need
+    # only one mask. Keep both the RGB and the native RGB * alpha view
+    # meaningful, so the armory can use its unmodified vertex/pixel programs.
+    if surface.get("nativeBrushUV") and not np.any(static):
+        def motion_key(settings):
+            return settings_for_shader(settings), settings.get("direction"), settings.get("range")
+
+        key = motion_key(moving[0][1])
+        if all(motion_key(settings) == key for _, settings, _ in moving):
+            image = moving[0][2].copy()
+            for _, _, layer in moving[1:]:
+                image[..., :3] += layer[..., :3]
+                selected = layer[..., :3].max(axis=2) > 0
+                image[..., 3][selected] = layer[..., 3][selected]
+            if key[0][0] == "flow":
+                image[..., 3] = PHASE_START + PHASE_SPAN * np.clip(image[..., 3], 0, 1)
+            else:
+                image[..., 3] = 192 / 255
+            image[..., :3] /= image[..., 3:]
+            strength = float(image[..., :3].max())
+            image[..., :3] /= strength
+            return image, strength, (1, image.shape[0], (key[0],))
     slots = len(moving) + 1
     columns = 1 << math.ceil(math.log2(math.sqrt(slots)))
     rows = 1 << (math.ceil(slots / columns) - 1).bit_length()
@@ -73,22 +115,51 @@ def atlas_shader(recipe, gameplay):
         columns = rows
     else:
         columns, rows, tile, effects = recipe
-    uv_scale = _float((tile - 2 * TILE_PAD) / (columns * tile))
+    direct = columns == 1 and len(effects) == 1
+    if direct and not gameplay:
+        return None  # The native armory pass already multiplies RGB by alpha.
+    pad = TILE_PAD if effects else 0
+    uv_scale = _float((tile - 2 * pad) / (columns * tile))
     if rows != columns:
-        uv_scale = f"float2({uv_scale}, {_float((tile - 2 * TILE_PAD) / (rows * tile))})"
+        uv_scale = f"float2({uv_scale}, {_float((tile - 2 * pad) / (rows * tile))})"
     lines = [
         "Texture2D<float4> atlas : register(t0);",
         "SamplerState surfaceSampler : register(s0);",
+        "float4 loadTile(float2 uv, int2 cell, int2 size, int mip) {",
+        "    float2 pixel = uv * size - 0.5;",
+        "    int2 q = int2(floor(pixel));",
+        "    float2 weight = frac(pixel);",
+        "    int2 start = cell * size;",
+        "    int2 a = start + clamp(q, 0, size - 1);",
+        "    int2 b = start + clamp(q + 1, 0, size - 1);",
+        "    float4 top = lerp(atlas.Load(int3(a, mip)), atlas.Load(int3(b.x, a.y, mip)), weight.x);",
+        "    float4 bottom = lerp(atlas.Load(int3(a.x, b.y, mip)), atlas.Load(int3(b, mip)), weight.x);",
+        "    return lerp(top, bottom, weight.y);",
+        "}",
         "float4 main(float3 source : TEXCOORD0) : SV_Target {",
-        f"    float2 uv = frac(source.xy) * {uv_scale};",
-        f"    float2 dx = ddx(source.xy) * {uv_scale};",
-        f"    float2 dy = ddy(source.xy) * {uv_scale};",
+        f"    float2 unwrapped = source.xy * {uv_scale};",
+        "    float2 localUV = frac(source.xy);",
+        "    uint width, height, levels;",
+        "    atlas.GetDimensions(0, width, height, levels);",
+        f"    float tileSize = min((float)width / {columns}.0, (float)height / {rows}.0);",
+        f"    float maxLod = log2(max(1.0, tileSize / {MIN_LIGHT_TILE}.0));",
+        "    float lod = clamp(atlas.CalculateLevelOfDetail(surfaceSampler, unwrapped), 0.0, min(maxLod, (float)(levels - 1u)));",
+        "    int lo = (int)floor(lod), hi = (int)ceil(lod);",
+        f"    int2 loSize = max(int2((uint2(width, height) >> lo) / uint2({columns}, {rows})), 1);",
+        f"    int2 hiSize = max(int2((uint2(width, height) >> hi) / uint2({columns}, {rows})), 1);",
+        f"    float2 tileUV = localUV * {_float(1 - 2 * pad / tile)} + {_float(pad / tile)};",
     ]
-    for i in range(len(effects) + 1):
-        u = _float((i % columns + TILE_PAD / tile) / columns)
-        v = _float((i // columns + TILE_PAD / tile) / rows)
-        lines.append(f"    float4 s{i} = atlas.SampleGrad(surfaceSampler, uv + float2({u}, {v}), dx, dy);")
-    lines.append("    float3 result = s0.rgb;")
+    if direct:
+        lines.extend(("    float4 s1 = atlas.Sample(surfaceSampler, source.xy);",
+                      "    s1.rgb *= s1.a;",
+                      f"    bool steady = s1.a >= {_float(STEADY_LIMIT)};",
+                      f"    s1.a = saturate((s1.a - {_float(PHASE_START)}) / {_float(PHASE_SPAN)});"))
+    else:
+        for i in range(len(effects) + 1):
+            x, y = i % columns, i // columns
+            lines.extend((f"    float4 s{i} = loadTile(tileUV, int2({x}, {y}), loSize, lo);",
+                          f"    [branch] if (hi != lo) s{i} = lerp(s{i}, loadTile(tileUV, int2({x}, {y}), hiSize, hi), frac(lod));"))
+    lines.append("    float3 result = 0;" if direct else "    float3 result = s0.rgb;")
     for i, values in enumerate(effects, 1):
         if not gameplay:
             lines.append(f"    result += s{i}.rgb;")
@@ -102,6 +173,8 @@ def atlas_shader(recipe, gameplay):
             radians = _float(math.tau / max(.1, period))
             lines.append(f"    float b{i} = (1.0 - cos(source.z * {radians} + {_float(phase)})) * .5;")
             lines.append(f"    result += s{i}.rgb * lerp({_float(minimum)}, 1.0, b{i});")
+    if direct:
+        lines.append("    result = steady ? s1.rgb : result;")
     lines.append("    return float4(result, 1.0); }")
     return compile_shader("\n".join(lines))
 
@@ -148,10 +221,8 @@ def _connect(snippet, temp_offset, sample, time):
     return output, coordinate_temp + 1
 
 
-def patch_pixel(original, snippet, gameplay):
+def patch_pixel(original, snippet, gameplay, texture_slot):
     blocks = chunks(original)
-    _, bindings = reflection(blocks[b"RDEF"])
-    texture_slot = bindings["__tex_emissive_color"][5]
     code = blocks[b"SHEX"]
     program = list(instructions(code))
     temp_index = next(i for i, (opcode, _) in enumerate(program) if opcode == DCL_TEMPS)
@@ -190,18 +261,18 @@ def patch_pixel(original, snippet, gameplay):
     return make_container(blocks, len(original) % 8), clock_semantics[0]
 
 
-def patch_vertex(original, semantic):
+def patch_vertex(original, semantic, register):
     blocks = chunks(original)
-    variables, resources = reflection(blocks[b"RDEF"])
-    if CLOCK not in resources or variables[CLOCK][3] < 704:
-        raise ValueError("原生顶点着色器缺少游戏时钟缓冲区")
-    _, count, start, *_ = variables[CLOCK]
-    declared_time = [(u32(blocks[b"RDEF"], start + i * 40 + 4))
-                     for i in range(count)
-                     if cstring(blocks[b"RDEF"], u32(blocks[b"RDEF"], start + i * 40)) == "time"]
-    if declared_time != [700]:
-        raise ValueError("原生材质时间字段布局已变化")
-    register = resources[CLOCK][5]
+    if b"RDEF" in blocks:
+        variables, resources = reflection(blocks[b"RDEF"])
+        if CLOCK not in resources or variables[CLOCK][3] < 704 or resources[CLOCK][5] != register:
+            raise ValueError("原生顶点着色器缺少游戏时钟缓冲区")
+        _, count, start, *_ = variables[CLOCK]
+        declared_time = [u32(blocks[b"RDEF"], start + i * 40 + 4)
+                         for i in range(count)
+                         if cstring(blocks[b"RDEF"], u32(blocks[b"RDEF"], start + i * 40)) == "time"]
+        if declared_time != [700]:
+            raise ValueError("原生材质时间字段布局已变化")
     output, mask = signature(blocks[b"OSGN"])[semantic]
     if not mask & 8:
         raise ValueError("原生顶点着色器缺少所需发光输出")
@@ -223,52 +294,214 @@ def patch_vertex(original, semantic):
     return make_container(blocks, len(original) % 8)
 
 
-def specialize_parent(main, gpu, recipe):
-    identity_key = json.dumps(recipe, separators=(",", ":"), allow_nan=False)
+def verify_steady_tag(groups):
+    """Read back the alpha test and its conditional selection in each lit pass."""
+    limit = struct.unpack("<I", struct.pack("<f", STEADY_LIMIT))[0]
+    count = 0
+    for group in groups:
+        if LIGHT_TEXTURE not in group[4].textures or not any(b[1:] == (816, 0, 1) for b in group[0].buffers):
+            continue
+        condition = None
+        for op, line in instructions(chunks(group[4].raw)[b"SHEX"]):
+            if op == 29 and line[-2:] == [0x4001, limit]:  # ge alpha, threshold
+                condition = line[2]
+            if op == 55 and line[4] == condition:  # movc
+                count += 1
+                break
+        else:
+            raise ValueError("常亮遮罩缺少独立的透明度判断")
+    if count != 5:
+        raise ValueError("常亮遮罩程序数量不匹配")
+    return count
+
+
+def verify_native_coordinates(groups):
+    """Check the actual texture coordinate outputs in compact surface programs."""
+    checked = 0
+    for index, group in enumerate(groups):
+        if PROJECTED_TEXTURES.isdisjoint(group[4].textures):
+            continue
+        blocks = chunks(group[0].raw)
+        uv = signature(blocks[b"ISGN"])[("TEXCOORD", 0)][0]
+        outputs = {line[2] for op, line in instructions(blocks[b"SHEX"])
+                   if op == 54 and len(line) == 5 and (line[1] >> 12) & 255 == OUTPUT
+                   and (line[3] >> 12) & 255 == INPUT and (line[3] >> 4) & 255 == 0x44
+                   and line[4] == uv}
+        if len(outputs) != 2:
+            raise ValueError(f"原生 UV0 传递异常，程序 {index}")
+        checked += 1
+    if checked != 22:
+        raise ValueError("原生贴图程序数量不匹配")
+    return checked
+
+
+def project_vertex_uv(original, chart):
+    """Replace only the two stock UV fan-outs, preserving position, skin and depth."""
+    blocks = chunks(original)
+    inputs = signature(blocks[b"ISGN"])
+    position, position_mask = inputs[("POSITION", 0)]
+    native_uv, _ = inputs[("TEXCOORD", 0)]
+    u, v, scale_u, scale_v, offset_u, offset_v = chart
+    if position_mask & 7 != 7:
+        raise ValueError("原生投射材质缺少三维位置输入")
+    # The sampled textures use the two packed xyxy copies of TEXCOORD0.
+    def swizzle(first, second):
+        lanes = first | second << 2 | first << 4 | second << 6
+        return 2 | 1 << 2 | lanes << 4 | INPUT << 12 | 1 << 20
+
+    def literal(*floats):
+        return [0x4002, *struct.unpack("<4I", struct.pack("<4f", *floats))]
+
+    code = blocks[b"SHEX"]
+    updated, outputs = [], set()
+    for opcode, line in instructions(code):
+        if (opcode == 54 and len(line) == 5 and line[1] == _register(OUTPUT, 0, 15)[0]
+                and line[3:] == [swizzle(0, 1), native_uv]):
+            outputs.add(line[2])
+            args = [*line[1:3], swizzle(u, v), position, *literal(scale_u, scale_v, scale_u, scale_v),
+                    *literal(offset_u, offset_v, offset_u, offset_v)]
+            line = [50 | (len(args) + 1) << 24, *args]  # mad
+        updated.append(line)
+    if len(outputs) != 2:
+        raise ValueError("原生材质的绘图坐标输出与投射布局不匹配")
+    blocks[b"SHEX"] = code_with(code, updated)
+    return make_container(blocks, len(original) % 8)
+
+
+def specialize_parent(main, gpu, recipe, chart=None, aperture=None):
+    if recipe[0] == "flipbook-v1":
+        if chart is not None:
+            raise ValueError("动图必须使用原装 UV0")
+        from native_flipbook import specialize
+        return specialize(main, gpu, recipe, aperture)
+    identity_key = json.dumps((recipe, chart, aperture), separators=(",", ":"), allow_nan=False)
     digest = hashlib.sha256(gpu).hexdigest()
-    identity = murmur64_hash(("content/mods/weaponpaint/animated/v1/" + digest + "/" + identity_key).encode("ascii"))
-    templates = {value: atlas_shader(recipe, value) for value in (False, True)}
+    uses_clock = bool(recipe[-1])
+    templates = ({False: None} if aperture and not chart and not uses_clock else
+                 {value: atlas_shader(recipe, value) for value in ((False, True) if uses_clock else (False,))})
     edits = {}
-    gameplay_passes = armory_passes = 0
+    gameplay_passes = armory_passes = projected_passes = 0
     pixel_cache, vertex_cache = {}, {}
-    for group in programs(gpu):
+    groups = list(programs(gpu))
+    compact = digest == COMPACT_SURFACE_SHA256
+    shared = verify_compact_links(gpu, groups) if compact else 0
+    for group in groups:
         pixel = group.get(4)
-        if not pixel or "__tex_emissive_color" not in reflection(chunks(pixel.raw)[b"RDEF"])[1]:
+        if not pixel:
+            continue
+        lit = LIGHT_TEXTURE in pixel.textures
+        project_uv = chart is not None and not PROJECTED_TEXTURES.isdisjoint(pixel.textures)
+        if not (lit or project_uv):
             continue
         vertex = group.get(1, group[0])
-        gameplay = CLOCK in reflection(chunks(vertex.raw)[b"RDEF"])[1]
-        key = pixel.name, gameplay
-        if key not in pixel_cache:
-            pixel_cache[key] = patch_pixel(pixel.raw, templates[gameplay], gameplay)
-        patched, semantic = pixel_cache[key]
-        edits[pixel.offset] = (pixel, patched)
-        if gameplay:
+        if compact:
+            clock = next((slot for _, size, slot, count in vertex.buffers
+                          if (size, slot, count) == (816, 0, 1)), None)
+        else:
+            block = chunks(vertex.raw).get(b"RDEF")
+            if not block:
+                raise ValueError("当前原生发光材质的时钟布局未经验证，请重新校验游戏资源")
+            binding = reflection(block)[1].get(CLOCK)
+            clock = binding[5] if binding else None
+        gameplay = clock is not None
+        semantic = None
+        if lit:
+            pass_clock = gameplay and uses_clock
+            if templates[pass_clock] is not None:
+                key = pixel.name, pass_clock, pixel.textures[LIGHT_TEXTURE]
+                if key not in pixel_cache:
+                    pixel_cache[key] = patch_pixel(pixel.raw, templates[pass_clock], pass_clock, pixel.textures[LIGHT_TEXTURE])
+                patched, semantic = pixel_cache[key]
+                edits[pixel.offset] = (pixel, patched)
+            gameplay_passes += int(gameplay)
+            armory_passes += int(not gameplay)
+        if semantic or project_uv:
             key = vertex.name, semantic
             if key not in vertex_cache:
-                vertex_cache[key] = patch_vertex(vertex.raw, semantic)
+                code = project_vertex_uv(vertex.raw, chart) if project_uv else vertex.raw
+                vertex_cache[key] = patch_vertex(code, semantic, clock) if semantic else code
             edits[vertex.offset] = (vertex, vertex_cache[key])
-            gameplay_passes += 1
-        else:
-            armory_passes += 1
-    if gameplay_passes != 10 or armory_passes != 10:
+            projected_passes += int(project_uv)
+    if gameplay_passes != (5 if compact else 10) or armory_passes != 10:
         raise ValueError("此资产版本的原生发光程序集合不匹配")
-    renamed, source = {}, bytearray(gpu)
+    if aperture:
+        if not compact:
+            raise ValueError("此版本未验证瞄具视窗程序")
+        # Some stages are shared. Apply the cutout once, after lighting and
+        # projection, including the non-emissive depth and surface passes.
+        patched_offsets = set()
+        for group in groups:
+            if not any(b[1:] == (816, 0, 1) for b in group[0].buffers):
+                continue
+            for stage in (0, 4):
+                record = group[stage]
+                if record.offset in patched_offsets:
+                    continue
+                raw = edits.get(record.offset, (record, record.raw))[1]
+                edits[record.offset] = (record, native_optics.patch(raw, aperture, stage == 0))
+                patched_offsets.add(record.offset)
+    identity, new_main, output, checked = rebuild_parent(
+        main, gpu, groups, edits, SURFACE_PARENT, identity_key, shared if compact else None)
+    direct = templates[False] is None
+    aperture_passes = native_optics.verify(checked) if aperture else 0
+    return identity, new_main, output, dict(gameplayPasses=gameplay_passes, armoryPasses=armory_passes,
+                                           profile=recipe, originalSha256=digest, sharedStages=shared,
+                                           aperture=aperture, aperturePasses=aperture_passes,
+                                           steadyTag=uses_clock and direct,
+                                           minimumSampledTile=None if direct else MIN_LIGHT_TILE,
+                                           boundedSampling="native_uv0" if direct else "tile_trilinear",
+                                           positionProjection=chart, projectedPasses=projected_passes)
+
+
+def rebuild_parent(main, gpu, groups, edits, source_id, identity_key, shared):
+    """Relocate a private copy of a program table, including shared stages."""
+    digest = hashlib.sha256(gpu).hexdigest()
+    bytecode = hashlib.sha256()
+    for offset, (_, patched) in sorted(edits.items()):
+        bytecode.update(struct.pack("<II", offset, len(patched)))
+        bytecode.update(patched)
+    if source_id != SURFACE_PARENT:
+        raise ValueError("禁止从军械库的共享武器材质生成涂装程序")
+    version = "v6" if shared is not None else "v5"
+    identity = murmur64_hash((f"content/mods/weaponpaint/emission/{version}/" + digest + "/" + bytecode.hexdigest()
+                             + "/" + identity_key).encode("ascii"))
+    source = bytearray(gpu)
     root_name = u32(gpu, 4)
-    if root_name != SURFACE_PARENT >> 32:
-        raise ValueError("原生发光父材质不匹配")
+    if root_name != source_id >> 32:
+        raise ValueError("原生父材质不匹配")
     name_at = u32(gpu, 28) + 4
     if u32(gpu, name_at) != root_name:
-        raise ValueError("原生发光父材质记录不匹配")
+        raise ValueError("原生父材质记录不匹配")
     for offset in (4, name_at):
         struct.pack_into("<I", source, offset, identity >> 32)
+    if shared is not None:
+        # The same template can be used by the body and the optic. A new
+        # parent ID alone leaves both sets of passes under identical keys.
+        variants = paint_variants(gpu)
+        private = {}
+        for old, entry in variants.items():
+            key = murmur32_hash(f"content/mods/weaponpaint/variant/{identity:016x}/{old:08x}".encode("ascii"))
+            if not key or key in variants or key in private:
+                raise ValueError("涂装绘制变体编号冲突")
+            private[key] = entry
+            for at in entry[:2]:
+                struct.pack_into("<I", source, at, key)
     sections, start = [], 0
+    # Change every header and name reference, but write shared bytecode once.
+    references = {}
+    for group in groups:
+        for stage in group.values():
+            references.setdefault(stage.offset, []).append(stage)
+    # The stock stage name is the upper half of Murmur64(DXBC). Keep this
+    # convention in both the definition and every compact reference.
+    stage_names = {stage.name: stage.raw for group in groups for stage in group.values()}
     for at, (record, patched) in sorted(edits.items()):
-        renamed.setdefault(record.name, int.from_bytes(hashlib.sha256(
-            struct.pack("<QI", identity, record.name) + patched).digest()[:4], "little"))
-        if not renamed[record.name]:
-            raise ValueError("生成的着色器标识无效")
-        struct.pack_into("<II", source, record.header, len(patched), renamed[record.name])
-        struct.pack_into("<I", source, record.end, renamed[record.name])
+        name = murmur64_hash(patched) >> 32
+        if not name or stage_names.setdefault(name, patched) != patched:
+            raise ValueError("生成的着色器标识与另一程序冲突")
+        for reference in references[at]:
+            struct.pack_into("<II", source, reference.header, len(patched), name)
+            struct.pack_into("<I", source, reference.name_offset, name)
     for at, (record, patched) in sorted(edits.items()):
         sections.extend([source[start:at], patched])
         start = record.end
@@ -276,8 +509,25 @@ def specialize_parent(main, gpu, recipe):
     output = bytearray(b"".join(sections))
     struct.pack_into("<I", output, 8, len(output) - 8)
     struct.pack_into("<I", output, 24, len(output) - 8 - u32(output, 20))
+    if shared is not None:
+        # Sizes and names alone are insufficient. Each insertion also moves
+        # later shared records, even in passes whose shaders were not edited.
+        relocated = list(programs(bytes(output)))
+        for header, distance, _ in compact_stage_links(output, relocated):
+            struct.pack_into("<Q", output, header, distance)
     new_main = bytearray(main)
     struct.pack_into("<I", new_main, 16, len(output))
-    list(programs(bytes(output)))
-    return identity, bytes(new_main), bytes(output), dict(gameplayPasses=gameplay_passes, armoryPasses=armory_passes,
-                                                        profile=recipe, originalSha256=digest)
+    checked = list(programs(bytes(output)))
+    if shared is not None and verify_compact_links(output, checked) != shared:
+        raise ValueError("紧凑材质共享着色器数量发生变化")
+    if shared is not None and (paint_variants(output) != private or
+                               sum(entry[2] for entry in private.values()) != len(checked)):
+        raise ValueError("涂装绘制变体回读不匹配")
+    for before, after in zip(groups, checked, strict=True):
+        if before.keys() != after.keys():
+            raise ValueError("原生着色器阶段回读不一致")
+        for key, stage in before.items():
+            expected = edits[stage.offset][1] if stage.offset in edits else stage.raw
+            if after[key].raw != expected or after[key].textures != stage.textures or after[key].buffers != stage.buffers:
+                raise ValueError("原生着色器或材质绑定回读不一致")
+    return identity, bytes(new_main), bytes(output), checked

@@ -1,4 +1,4 @@
-import { MAX_LIGHT_REGIONS } from './emission.js';
+import { MAX_LIGHT_REGIONS, regionColorMode } from './emission.js';
 
 const PALETTE = ['#4bd4ff', '#ff647c', '#9b82ff', '#6df4a9', '#ffb35a', '#fbdcff', '#e9f96d', '#ffffff'];
 
@@ -55,9 +55,19 @@ export class LightRegionEditor {
       this.el('mask-regions').querySelector('.active .light-swatch').style.backgroundColor = this.region.color;
       this.draw();
     });
-    this.connect('mask-original-color', 'change', event => {
-      this.region.useImageColor = event.target.checked;
-      this.draw();
+    this.connect('mask-color-mode', 'change', event => {
+      const mode = event.target.value;
+      const region = this.region;
+      if (mode === 'original') {
+        region.previousColor = region.color;
+        region.color = '#ffffff';
+      } else if (region.previousColor) {
+        region.color = region.previousColor;
+        delete region.previousColor;
+      }
+      region.useImageColor = mode !== 'solid';
+      region.colorMode = mode;
+      this.select(region);
     });
     this.connect('mask-original-view', 'change', () => this.draw());
     for (const button of dialog.querySelectorAll('[data-mask-tool]')) button.addEventListener('click', () => {
@@ -135,13 +145,13 @@ export class LightRegionEditor {
     });
   }
 
-  async open(layer, settings) {
+  async open(layer, settings, frame = 0) {
     if (this.opening || this.dialog.open) return;
     this.opening = true;
     try {
       this.layerId = layer.layerId; this.layerName = layer.name;
       this.settings = settings;
-      this.artwork = await decode(`/images/${layer.imageHash}.png`);
+      this.artwork = await decode(`/images/${layer.animation?.frames[frame] || layer.imageHash}.png`);
       const scale = Math.min(1, 1600 / Math.max(this.artwork.width, this.artwork.height));
       this.width = Math.max(1, Math.round(this.artwork.width * scale));
       this.height = Math.max(1, Math.round(this.artwork.height * scale));
@@ -162,13 +172,23 @@ export class LightRegionEditor {
         }
         this.regions.push(region);
       }
-      if (!this.regions.length) this.regions.push(this.makeRegion());
+      if (!this.regions.length) {
+        const region = this.makeRegion();
+        if (layer.animation) {
+          region.color = '#ffffff';
+          region.useImageColor = true;
+          const context = region.image.getContext('2d');
+          context.fillStyle = 'white';
+          context.fillRect(0,0,this.width,this.height);
+        }
+        this.regions.push(region);
+      }
       this.history = [];
       this.points = [];
       this.tool = 'paint';
       for (const item of this.dialog.querySelectorAll('[data-mask-tool]')) item.classList.toggle('active', item.dataset.maskTool === this.tool);
       this.el('mask-original-view').checked = false;
-      this.el('mask-title').textContent = '图片发光区域 · ' + layer.name;
+      this.el('mask-title').textContent = layer.animation ? '第 ' + (frame + 1) + ' 帧 · 蒙版对全部帧生效' : '图片发光区域 · ' + layer.name;
       this.select(this.regions[0]);
       this.showPanel('regions');
       this.dialog.showModal();
@@ -223,13 +243,22 @@ export class LightRegionEditor {
       const active = region === entry;
       button.classList.toggle('active', active);
       button.setAttribute('aria-pressed', String(active));
-      button.append(swatch(entry.color), entry.name);
+      const chip = swatch(entry.color);
+      chip.classList.toggle('original', (entry.colorMode || regionColorMode(entry)) === 'original');
+      button.append(chip, entry.name);
       button.addEventListener('click', () => this.select(entry));
       list.append(button);
     }
     this.el('mask-region-name').value = region.name;
     this.el('mask-region-color').value = region.color;
-    this.el('mask-original-color').checked = region.useImageColor;
+    const mode = region.colorMode || regionColorMode(region);
+    this.el('mask-color-mode').value = mode;
+    this.el('mask-region-color').closest('label').hidden = mode === 'original';
+    this.el('mask-color-note').textContent = {
+      solid: '整个区域使用同一种发光颜色。',
+      original: '区域内的发光跟随原图每个像素的颜色。',
+      tint: '用手选的颜色给原图发光染色。'
+    }[mode];
     this.el('mask-add-region').disabled = this.regions.length >= MAX_LIGHT_REGIONS;
     this.el('mask-remove-region').disabled = this.regions.length <= 1;
     this.el('mask-status').textContent = '';
@@ -247,6 +276,14 @@ export class LightRegionEditor {
         scratch.clearRect(0, 0, this.width, this.height);
         scratch.drawImage(region.image, 0, 0);
         scratch.globalCompositeOperation = 'source-in';
+        if ((region.colorMode || regionColorMode(region)) === 'original') {
+          scratch.drawImage(this.artwork, 0, 0, this.width, this.height);
+          scratch.globalCompositeOperation = 'source-over';
+          context.globalCompositeOperation = 'screen';
+          context.drawImage(this.scratch, 0, 0);
+          context.globalCompositeOperation = 'source-over';
+          continue;
+        }
         scratch.fillStyle = region.color;
         scratch.fillRect(0, 0, this.width, this.height);
         if (region.useImageColor) {
