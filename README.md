@@ -1,6 +1,9 @@
 # WeaponPaintTool 武器涂装工具
 
-Windows x64 版 `1.8.0`，原作者 [StarAiri（strawberry0321）](https://github.com/strawberry0321/WeaponPaintTool)。本软件没有 Windows 数字签名，Windows 可能阻止启动。
+感谢原作者 [StarAiri（strawberry0321）](https://github.com/strawberry0321/WeaponPaintTool)！
+本分支为Vibe Coding
+
+本软件没有 Windows 数字签名，Windows 可能阻止启动。
 
 **本版只支持 Helldivers 2 的 Steam 构建 `27243501`。** 已收到 MP4 在游戏内循环播放的反馈。本次修复细长面板上视频贴花的像素块问题，验证范围为工作台、安装包回读及 Direct3D 离线渲染。
 
