@@ -1492,6 +1492,49 @@ def indexed_preview(root, unit, parts):
     return refs[order].tobytes(), np.concatenate(geometry)[order].tobytes()
 
 
+def part_triangle_positions(root, part):
+    """Triangle corner positions of a model part in assembled space."""
+    path = root / "models" / (part["unitId"][2:] + ".bin")
+    if not path.is_file():
+        return None
+    vertices = np.fromfile(path, dtype="<f4").reshape(-1, 3, 8)
+    start = part["offset"] // 96
+    count = part["count"] // 3
+    if start < 0 or start + count > len(vertices):
+        return None
+    matrix = np.asarray(part["assembledTransform"], dtype=np.float64)
+    return (vertices[start:start + count, :, :3].astype(np.float64) @ matrix[:3, :3].T +
+            matrix[:3, 3])
+
+
+def remap_face_selection(old_positions, new_positions, faces):
+    """Move selected face indices onto the new mesh by their assembled-space
+    triangle positions. Faces whose mesh was removed have no match and drop,
+    while remaining surfaces keep the decal at its original gun-space slot.
+    """
+    lookup = {}
+    if new_positions is not None:
+        rounded = np.rint(new_positions * 1e5).astype(np.int64)
+        for index, triangle in enumerate(rounded):
+            key = tuple(sorted(map(tuple, triangle.tolist())))
+            lookup.setdefault(key, index)
+    moved, dropped = [], 0
+    if old_positions is None:
+        return moved, len(faces)
+    rounded_old = np.rint(old_positions * 1e5).astype(np.int64)
+    for face in faces:
+        if not 0 <= face < len(old_positions):
+            dropped += 1
+            continue
+        key = tuple(sorted(map(tuple, rounded_old[face].tolist())))
+        match = lookup.get(key)
+        if match is None:
+            dropped += 1
+        else:
+            moved.append(match)
+    return sorted(set(moved)), dropped
+
+
 def regrouped_surfaces(old_root, new_root, old_parts, new_parts):
     """Match exact native surfaces, including splits across two new regions."""
     result = {}
@@ -1744,10 +1787,13 @@ def migration(project, target_pack, component_remap):
                 preview_bytes(target, new["unitId"])[new_offset:new_offset + size])
 
     report = []
+    face_geometry_cache = {}
     for layer in paint_layers(updated):
         original = layer.get("target", {}).get("componentInstanceIds", [])
         merged_targets = merge_painted_regions(layer, merged, old_parts, new_parts) if merged else set()
         remapped_coverage = set(merged_targets)
+        face_moved, face_dropped = 0, 0
+        anchors_remapped = set()
         legacy_pending = []
         for identity, candidates in legacy.items():
             if identity in component_remap:
@@ -1811,6 +1857,51 @@ def migration(project, target_pack, component_remap):
                 projection.update(side=side, u=[1 if side == "front" else -1, 0, 0],
                                   v=[0, 0, 1], normal=[0, -1 if side == "front" else 1, 0], cutoff=.02)
             upgrade_projection_depth(layer, assembly(updated, layer["weaponId"])["parts"])
+        if layer.get("coverageMode") == "faces" and layer.get("projection"):
+            coverage = layer.setdefault("coverage", {})
+            sources = layer.setdefault("coverageSources", {})
+            for identity in list(coverage):
+                if identity in remapped_coverage or same_surface(identity):
+                    continue
+                old_part, new_part = old_parts.get(identity), new_parts.get(identity)
+                if not old_part or not new_part or old_part.get("unitId") != new_part.get("unitId"):
+                    continue
+                geometry = face_geometry_cache.get(identity)
+                if geometry is None:
+                    geometry = (part_triangle_positions(source_root, old_part),
+                                part_triangle_positions(target, new_part))
+                    face_geometry_cache[identity] = geometry
+                old_positions, new_positions = geometry
+                if new_positions is None:
+                    continue
+                moved, dropped = remap_face_selection(old_positions, new_positions, coverage[identity])
+                face_moved += len(moved)
+                face_dropped += dropped
+                anchor = layer.get("anchor", {})
+                if anchor.get("instanceId") == identity:
+                    triangle = anchor.get("triangle")
+                    if isinstance(triangle, int):
+                        anchor_moved, _ = remap_face_selection(old_positions, new_positions, [triangle])
+                        if anchor_moved:
+                            anchor["triangle"] = anchor_moved[0]
+                        else:
+                            anchor.pop("triangle", None)
+                    anchors_remapped.add(identity)
+                if moved:
+                    coverage[identity] = moved
+                    sources[identity] = {**sources.get(identity, {"unitId": new_part["unitId"]}),
+                                         "unitId": new_part["unitId"], "count": new_part["count"]}
+                    remapped_coverage.add(identity)
+                else:
+                    coverage.pop(identity, None)
+                    sources.pop(identity, None)
+            if not coverage:
+                # Every originally painted face was removed from the new mesh.
+                # Keep the layer's settings for later editing but hide it.
+                layer["coverageMode"] = "whole"
+                layer.pop("coverage", None)
+                layer.pop("coverageSources", None)
+                layer["enabled"] = False
         coverage_pending = list(legacy_pending)
         if layer.get("coverageMode") in ("quads", "faces"):
             for identity in layer.get("coverage", {}):
@@ -1821,6 +1912,8 @@ def migration(project, target_pack, component_remap):
         if anchor := layer.get("anchor", {}).get("instanceId"):
             anchors.add(anchor)
         for identity in sorted(anchors):
+            if identity in anchors_remapped:
+                continue
             if identity not in merged_targets and not same_surface(identity) and identity not in pending:
                 pending.append(identity)
         if pending or coverage_pending:
@@ -1828,7 +1921,9 @@ def migration(project, target_pack, component_remap):
         else:
             layer.pop("migrationPending", None)
         report.append(dict(layerId=layer["layerId"], matched=len(original) - len(pending), pending=pending,
-                           matchRatio=(len(original) - len(pending)) / max(len(original), 1), coverageReview=coverage_pending))
+                           matchRatio=(len(original) - len(pending)) / max(len(original), 1),
+                           coverageReview=coverage_pending, coverageMoved=face_moved,
+                           coverageDropped=face_dropped))
     updated["revision"] += 1
     updated["projectId"] = uuid.uuid4().hex
     updated["migration"] = dict(sourceProjectId=project["projectId"], sourceArchiveHash=source_archive_hash, layers=report,

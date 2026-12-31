@@ -2826,7 +2826,10 @@ async function showAssetManagement() {
     const manifest = pack.manifest;
     const current = manifest.catalogHash === projectPackHash(state.project) ? ' · 当前工程' : '';
     const active = pack.active ? ' · 新工程默认' : '';
-    return `<h3>${escapeHTML(manifest.packId)} / ${escapeHTML(manifest.version)}</h3><p class="capability">${escapeHTML(manifest.units)} 个原生 Unit · 构建 ${escapeHTML(manifest.gameBuild)}${current}${active}</p>`;
+    const migrate = pack.id.startsWith('installed/') && manifest.catalogHash !== projectPackHash(state.project)
+      ? `<button class="pack-migrate" data-target="${escapeHTML(pack.id)}" data-label="${escapeHTML(manifest.packId + ' / ' + manifest.version)}">迁移到此版本</button>`
+      : '';
+    return `<h3>${escapeHTML(manifest.packId)} / ${escapeHTML(manifest.version)}</h3><p class="capability">${escapeHTML(manifest.units)} 个原生 Unit · 构建 ${escapeHTML(manifest.gameBuild)}${current}${active}</p>${migrate}`;
   }).join('');
   const imported = packs.find(pack => pack.id === state.migrationTarget);
   if (imported) {
@@ -2839,6 +2842,11 @@ async function showAssetManagement() {
 }
 
 connect('#assets', 'click', showAssetManagement);
+connect('#asset-info', 'click', event => {
+  const button = event.target.closest?.('.pack-migrate');
+  if (!button) return;
+  setMigrationTarget(button.dataset.target, `迁移目标为 ${button.dataset.label}`);
+});
 connect('#import-pack', 'click', () => $('#pack-input').click());
 connect('#pack-input', 'change', async event => {
   const file = event.target.files[0];
@@ -2862,6 +2870,17 @@ connect('#patch-input', 'change', async event => {
     });
     report.textContent = JSON.stringify(result.report, null, 2);
     event.target.value = '';
+    const existing = Object.keys(state.project.assetLocks || {})
+      .some(key => key.startsWith(result.packId + '.'));
+    if (existing) {
+      // Same patch asset already backs this project: keep the painted project
+      // and offer the new version as its migration target.
+      setMigrationTarget(`installed/${result.packId}/${result.version}`,
+        `迁移目标为 ${result.packId} / ${result.version}`);
+      report.textContent = '已导入补丁新版本。点击「迁移并另存工程」即可把当前工程迁移到该版本；选面贴花会按原来的枪身位置映射。\n'
+        + JSON.stringify(result.report, null, 2);
+      return;
+    }
     $('#assets-dialog').close();
     await openProject({ path: result.saved.relativePath });
   } catch (error) {
