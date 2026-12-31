@@ -2578,15 +2578,34 @@ connect('#new-project', 'click', async () => {
 });
 connect('#open-project', 'click', async () => {
   const projects = await api('/api/projects');
-  $('#saved-projects').replaceChildren();
-  for (const project of projects.sort((a, b) => b.modified - a.modified)) {
-    const button = document.createElement('button');
-    button.className = 'project-item';
-    button.textContent = project.name;
-    button.addEventListener('click', () => openProject({ path: project.path }).catch(handleError));
-    $('#saved-projects').append(button);
-  }
-  if (!projects.length) $('#saved-projects').innerHTML = '<p class="empty">保存的工程会显示在这里。</p>';
+  const list = $('#saved-projects');
+  const render = () => {
+    list.replaceChildren();
+    for (const project of projects.sort((a, b) => b.modified - a.modified)) {
+      const row = document.createElement('div');
+      row.className = 'project-row';
+      const button = document.createElement('button');
+      button.className = 'project-item';
+      button.textContent = project.name;
+      button.addEventListener('click', () => openProject({ path: project.path }).catch(handleError));
+      const remove = document.createElement('button');
+      remove.className = 'project-delete';
+      remove.textContent = '删除';
+      remove.title = '删除此保存的工程版本';
+      remove.addEventListener('click', async () => {
+        if (!await confirmAssetDelete(`删除工程「${project.name}」？此操作不可恢复。`, '删除工程')) return;
+        await api('/api/project-delete', { path: project.path, currentProjectId: state.project.projectId });
+        const index = projects.indexOf(project);
+        if (index >= 0) projects.splice(index, 1);
+        render();
+        toast('已删除工程 ' + project.name);
+      });
+      row.append(button, remove);
+      list.append(row);
+    }
+    if (!projects.length) list.innerHTML = '<p class="empty">保存的工程会显示在这里。</p>';
+  };
+  render();
   $('#open-dialog').showModal();
 });
 connect('#browse-project', 'click', () => $('#project-input').click());
@@ -2819,54 +2838,178 @@ function setMigrationTarget(target, label) {
   $('#migration-report').textContent = '';
 }
 
-async function showAssetManagement() {
+function formatImportedTime(value) {
+  if (!value) return '';
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? '' : ' · 导入于 ' + date.toLocaleString('zh-CN', { hour12: false });
+}
+
+async function renderAssetList() {
   const [packs, stock] = await Promise.all([api('/api/asset-packs'), api('/api/stock-status')]);
   setStockStatus(stock);
-  $('#asset-info').innerHTML = packs.map(pack => {
+  const projectLocks = new Set(Object.values(state.project.assetLocks || {}));
+  const visible = packs.filter(pack => {
     const manifest = pack.manifest;
+    return manifest.catalogHash === projectPackHash(state.project)
+      || projectLocks.has(manifest.catalogHash)
+      || pack.id === state.migrationTarget
+      || pack.id.startsWith('stock/');
+  });
+  $('#asset-info').innerHTML = visible.map(pack => {
+    const manifest = pack.manifest;
+    const installed = pack.id.startsWith('installed/');
     const current = manifest.catalogHash === projectPackHash(state.project) ? ' · 当前工程' : '';
     const active = pack.active ? ' · 新工程默认' : '';
-    return `<h3>${escapeHTML(manifest.packId)} / ${escapeHTML(manifest.version)}</h3><p class="capability">${escapeHTML(manifest.units)} 个原生 Unit · 构建 ${escapeHTML(manifest.gameBuild)}${current}${active}</p>`;
+    const name = manifest.displayName || (manifest.packId + ' / ' + manifest.version);
+    const targetLabel = manifest.displayName ? (manifest.displayName + ' / ' + manifest.version) : (manifest.packId + ' / ' + manifest.version);
+    const imported = formatImportedTime(pack.importedAt);
+    const migrate = installed && manifest.catalogHash !== projectPackHash(state.project)
+      ? `<button class="pack-migrate" data-target="${escapeHTML(pack.id)}" data-label="${escapeHTML(targetLabel)}">迁移到此版本</button>`
+      : '';
+    const savedUsers = Array.isArray(pack.savedUsers) ? pack.savedUsers : [];
+    const inUse = pack.inUse || projectLocks.has(manifest.catalogHash) || savedUsers.length > 0;
+    const remove = installed
+      ? `<button class="pack-delete" data-id="${escapeHTML(pack.id)}" data-label="${escapeHTML(targetLabel)}" ${inUse ? 'disabled title="当前工程、自动保存或已保存工程仍在使用此资产；请先删除相关工程版本"' : ''}>删除</button>`
+      : '';
+    const savedInfo = savedUsers.length
+      ? `<p class="subtle">已保存工程 ${escapeHTML(savedUsers.length)} 处在用：${escapeHTML(savedUsers.join('、'))}（删除对应工程版本后可删资产）</p>`
+      : '';
+    const actions = (migrate || remove) ? `<div class="button-row">${migrate}${remove}</div>` : '';
+    return `<h3>${escapeHTML(name)}</h3><p class="capability">${escapeHTML(manifest.packId)} / ${escapeHTML(manifest.version)} · ${escapeHTML(manifest.units)} 个原生 Unit · 构建 ${escapeHTML(manifest.gameBuild)}${escapeHTML(current)}${escapeHTML(active)}${escapeHTML(imported)}</p>${savedInfo}${actions}`;
   }).join('');
   const imported = packs.find(pack => pack.id === state.migrationTarget);
   if (imported) {
-    setMigrationTarget(imported.id, `迁移目标为 ${imported.manifest.packId} / ${imported.manifest.version}`);
-  } else {
+    const manifest = imported.manifest;
+    const label = manifest.displayName ? (manifest.displayName + ' / ' + manifest.version) : (manifest.packId + ' / ' + manifest.version);
+    setMigrationTarget(imported.id, `迁移目标为 ${label}`);
+  } else if (!(state.migrationTarget && state.migrationTarget.startsWith('installed/'))) {
     setMigrationTarget(stock.ready && stock.packHash !== projectPackHash(state.project) ? 'builtin' : null,
       `迁移目标为默认资产（构建 ${stock.cachedBuild}）`);
+  } else {
+    setMigrationTarget(null, '');
   }
+}
+
+async function showAssetManagement() {
+  await renderAssetList();
   $('#assets-dialog').showModal();
 }
 
+let assetNameResolve = null;
+function askAssetName(defaultName, title = '命名导入资产') {
+  return new Promise(resolve => {
+    const dialog = $('#asset-name-dialog');
+    $('#asset-name-title').textContent = title;
+    $('#asset-name-input').value = defaultName || '';
+    const previous = assetNameResolve;
+    assetNameResolve = resolve;
+    if (previous) previous(null);
+    dialog.addEventListener('close', () => {
+      if (assetNameResolve === resolve) { assetNameResolve = null; resolve(null); }
+    }, { once: true });
+    dialog.showModal();
+    $('#asset-name-input').focus();
+    $('#asset-name-input').select();
+  });
+}
+connect('#asset-name-form', 'submit', event => {
+  event.preventDefault();
+  const value = $('#asset-name-input').value.trim();
+  if (!value) return;
+  const resolve = assetNameResolve;
+  assetNameResolve = null;
+  $('#asset-name-dialog').close();
+  if (resolve) resolve(value);
+});
+connect('#asset-name-cancel', 'click', () => $('#asset-name-dialog').close());
+
+let assetDeleteResolve = null;
+function confirmAssetDelete(message, title = '删除资产') {
+  return new Promise(resolve => {
+    const dialog = $('#asset-delete-dialog');
+    $('#asset-delete-title').textContent = title;
+    $('#asset-delete-message').textContent = message;
+    assetDeleteResolve = resolve;
+    dialog.addEventListener('close', () => {
+      if (assetDeleteResolve === resolve) { assetDeleteResolve = null; resolve(false); }
+    }, { once: true });
+    dialog.showModal();
+  });
+}
+connect('#asset-delete-confirm', 'click', () => {
+  const resolve = assetDeleteResolve;
+  assetDeleteResolve = null;
+  $('#asset-delete-dialog').close();
+  if (resolve) resolve(true);
+});
+connect('#asset-delete-cancel', 'click', () => $('#asset-delete-dialog').close());
+
 connect('#assets', 'click', showAssetManagement);
+connect('#asset-info', 'click', async event => {
+  const migrate = event.target.closest?.('.pack-migrate');
+  if (migrate) {
+    setMigrationTarget(migrate.dataset.target, `迁移目标为 ${migrate.dataset.label}`);
+    return;
+  }
+  const remove = event.target.closest?.('.pack-delete');
+  if (!remove) return;
+  if (!await confirmAssetDelete(`删除资产「${remove.dataset.label}」？此操作不可恢复。`)) return;
+  const result = await api('/api/assets/delete', {
+    id: remove.dataset.id,
+    currentLocks: Object.values(state.project.assetLocks || {})
+  });
+  if (state.migrationTarget === remove.dataset.id) state.migrationTarget = null;
+  await renderAssetList();
+  toast('已删除资产 ' + result.displayName);
+});
 connect('#import-pack', 'click', () => $('#pack-input').click());
 connect('#pack-input', 'change', async event => {
   const file = event.target.files[0];
   if (!file) return;
-  const result = await api('/api/assets/import', { data: await fileData(file) });
-  setMigrationTarget(result.id, `迁移目标为 ${result.packId} / ${result.version}`);
-  $('#migration-report').textContent = JSON.stringify(result, null, 2);
+  const data = await fileData(file);
+  const name = await askAssetName(file.name.replace(/\.[^.]+$/, ''), '命名导入资产');
   event.target.value = '';
+  if (!name) return;
+  const result = await api('/api/assets/import', { data, name });
+  state.migrationTarget = result.id;
+  await renderAssetList();
+  $('#migration-report').textContent = JSON.stringify(result, null, 2);
 });
 connect('#import-patch', 'click', () => $('#patch-input').click());
 connect('#patch-input', 'change', async event => {
   const files = [...event.target.files];
   if (!files.length) return;
   const report = $('#patch-report');
+  const base = files[0].name.replace(/\.patch_\d+(\.(gpu_resources|stream))?$/, '');
+  const defaultName = '导入 ' + (base || '外部补丁');
+  const filesData = await Promise.all(files.map(async file => ({ name: file.name, data: await fileData(file) })));
+  event.target.value = '';
+  const name = await askAssetName(defaultName, '命名导入资产');
+  if (!name) return;
   report.textContent = '正在合并外部补丁与游戏资产…';
   try {
-    const base = files[0].name.replace(/\.patch_\d+(\.(gpu_resources|stream))?$/, '');
     const result = await api('/api/import-patch', {
-      label: '导入 ' + (base || '外部补丁'),
-      files: await Promise.all(files.map(async file => ({ name: file.name, data: await fileData(file) })))
+      label: name,
+      files: filesData
     });
     report.textContent = JSON.stringify(result.report, null, 2);
-    event.target.value = '';
+    const existing = Object.keys(state.project.assetLocks || {})
+      .some(key => key.startsWith(result.packId + '.'));
+    if (existing) {
+      // Same patch asset already backs this project: keep the painted project
+      // and offer the new version as its migration target.
+      state.migrationTarget = `installed/${result.packId}/${result.version}`;
+      await renderAssetList();
+      setMigrationTarget(`installed/${result.packId}/${result.version}`,
+        `迁移目标为 ${name} / ${result.version}`);
+      report.textContent = '已导入补丁新版本。点击「迁移并另存工程」即可把当前工程迁移到该版本；选面贴花会按原来的枪身位置映射。\n'
+        + JSON.stringify(result.report, null, 2);
+      return;
+    }
     $('#assets-dialog').close();
     await openProject({ path: result.saved.relativePath });
   } catch (error) {
     report.textContent = error.message;
-    event.target.value = '';
   }
 });
 connect('#migrate-project', 'click', async () => {

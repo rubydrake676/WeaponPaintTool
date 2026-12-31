@@ -231,6 +231,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 result = core.migration(data["project"], data["targetPack"], data.get("componentRemap", {}))
             elif path == "/api/assets/import":
                 result = asset_management.import_pack(data)
+            elif path == "/api/assets/delete":
+                result = asset_management.delete_pack(data)
+            elif path == "/api/project-delete":
+                result = asset_management.delete_project(data)
             elif path == "/api/import-patch":
                 result = patch_import.import_patch_data(data)
                 saved = core.save_project(result.pop("project"))

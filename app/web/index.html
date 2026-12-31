@@ -331,6 +331,19 @@
       </div>
     </div>
   </dialog>
+  <dialog id="asset-name-dialog" aria-labelledby="asset-name-title">
+    <form method="dialog" class="dialog-header"><h2 id="asset-name-title">命名导入资产</h2><button aria-label="关闭">×</button></form>
+    <form id="asset-name-form" class="dialog-content">
+      <label class="field">资产名称<input id="asset-name-input" type="text" maxlength="60" required></label>
+      <p class="subtle">名称会显示在资产列表中，用于区分不同版本。</p>
+    </form>
+    <div class="dialog-footer"><button id="asset-name-cancel" type="button">取消</button><button id="asset-name-confirm" form="asset-name-form" class="primary">确定</button></div>
+  </dialog>
+  <dialog id="asset-delete-dialog" aria-labelledby="asset-delete-title">
+    <form method="dialog" class="dialog-header"><h2 id="asset-delete-title">删除资产</h2><button aria-label="关闭">×</button></form>
+    <div class="dialog-content"><p id="asset-delete-message"></p></div>
+    <div class="dialog-footer"><button id="asset-delete-cancel" type="button">取消</button><button id="asset-delete-confirm" class="primary">删除</button></div>
+  </dialog>
   <div id="context-menu" class="context-menu" role="menu" hidden></div>
   <div id="toast" class="toast" role="status" hidden></div>
 </body>
