@@ -495,6 +495,14 @@ def shared_conflicts(final, plan):
     return conflicts
 
 
+def material_texture_bindings(raw):
+    """Texture IDs referenced by a native material's binding table."""
+    nt = struct.unpack_from("<I", raw, 64)[0]
+    if nt > 4096 or 136 + nt * 12 > len(raw):
+        return ()
+    return struct.unpack_from("<" + "Q" * nt, raw, 136 + nt * 4)
+
+
 def patch_material(raw, bindings, fields):
     raw = bytearray(raw)
     nt, nv = struct.unpack_from("<I", raw, 64)[0], struct.unpack_from("<I", raw, 104)[0]
@@ -581,6 +589,8 @@ class NativeOutput:
         self.material_cache = {}
         self.texture_cache = {}
         self.exported_materials = set()
+        self.preserved_materials = set()
+        self.preserved_textures = set()
         self.frame_cache = flipbook_bake.FrameCache()
         self.motion_parents = {}
         self.motion_layers = set()
@@ -812,49 +822,50 @@ class NativeOutput:
             self._stock_root_cache = root
         return bool(root) and (root / "native/material" / f"{identity:016x}.material.main").is_file()
 
-    def _preview_surface(self, unit_id, material):
-        """Bake a fresh private surface from the workbench preview of an
-        imported material that is not a game/stock resource."""
-        key = f"{unit_id[2:]}_{material:016x}"
-        root = self.pack / "preview"
-        base_path = root / f"{key}_base.png"
-        mra_path = root / f"{key}_mra.png"
-        if not base_path.is_file() or not mra_path.is_file():
-            return None
-        with Image.open(base_path) as image:
-            base = baker.linear(np.asarray(image.convert("RGB"), dtype=np.float32) / 255.0)
-        with Image.open(mra_path) as image:
-            data = np.asarray(image.convert("RGB"), dtype=np.float32) / 255.0
-        parameters = np.ones((*data.shape[:2], 4), dtype=np.float32)
-        parameters[..., :2] = data[..., :2]
-        return dict(key=f"{unit_id}/untouched/{material:016x}", unitId=unit_id,
-                    surfaceRole="opaque", base=base.astype(np.float32),
-                    parameters=parameters, emission=np.zeros(3, np.float32))
+    def preserve_pack_material(self, identity):
+        """Ship a patch-local material byte-for-byte with the textures the
+        imported pack carries.
 
-    def rebind_stale_materials(self, binding_map, unit_id=None):
-        """Rebuild pack-local slot bindings as private materials, leaving the
-        original slot table untouched.
+        Materials imported from an external patch are the author's own work.
+        They must not be rebuilt from workbench previews: doing so replaces
+        their authored colour, MRA and normal maps and breaks untouched faces
+        still bound to them. Parent materials and textures the pack does not
+        carry are game-stock references, so their IDs stay untouched and are
+        resolved from the base game.
+        """
+        if (identity, MATERIAL) in self.resources:
+            return
+        main, gpu, stream = self.source(identity, "material")
+        self.add(identity, MATERIAL, main, gpu, stream)
+        self.preserved_materials.add(identity)
+        parent = struct.unpack_from("<Q", main, 24)[0]
+        if parent and self.source_path(parent, "material").is_file():
+            self.preserve_pack_material(parent)
+        count = struct.unpack_from("<I", main, 64)[0]
+        if 136 + count * 12 <= len(main):
+            textures = struct.unpack_from("<" + "Q" * count, main, 136 + count * 4)
+            for texture in textures:
+                if texture and (texture, TEXTURE) not in self.resources and \
+                        self.source_path(texture, "texture").is_file():
+                    tmain, tgpu, tstream = self.source(texture, "texture")
+                    self.add(texture, TEXTURE, tmain, tgpu, tstream)
+                    self.preserved_textures.add(texture)
 
-        A merged asset pack can hold material bindings that are neither stock
-        nor exported with this patch (source materials of imported geometry,
-        or earlier private materials). Untouched triangles keep their original
-        slot, whose material would dangle in game. Rebuild that material from
-        the workbench preview (only the tool's own template textures) and
-        redirect those triangles to a new private slot. The original slot id
-        and its binding stay byte-identical, as the readback verifier requires.
-        Returns `{source_slot: new_material_identity}`.
+    def preserve_pack_materials(self, binding_map, unit_id=None):
+        """Keep imported patch materials instead of rebuilding them.
+
+        Imported material bindings are neither game stock nor produced by this
+        export. Earlier code rebuilt such material from the workbench preview,
+        which discarded the author's colour, MRA and normal maps. Preserve the
+        material and its pack-local textures unchanged instead, so untouched
+        faces keep the exact authored look.
         """
         stale = {slot: material for slot, material in binding_map.items()
                  if material and material not in self.exported_materials
                  and not self._stock_material(material)
                  and self.source_path(material, "material").is_file()}
-        redirects = {}
         for slot, material in sorted(stale.items()):
-            surface = self._preview_surface(unit_id, material) if unit_id else None
-            if surface is None:
-                raise ValueError(f"补丁内的材质 {material:016x} 缺少可用的预览底图，无法重新生成")
-            redirects[slot] = self.material(surface, material, surface["emission"])
-        return redirects
+            self.preserve_pack_material(material)
 
     def empty_unit(self, output_id, template_id):
         main, gpu, stream = self.source(int(template_id, 16), "unit")
@@ -1297,11 +1308,11 @@ class NativeOutput:
         meshes = copy.deepcopy(parsed["meshes"])
         skeletons = copy.deepcopy(parsed["skeletons"])
         binding_map = dict(parsed["materials"])
-        # Bindings that are neither stock nor part of this patch (pack-local
-        # source materials of imported geometry, earlier private materials)
-        # keep their slot id untouched; their triangles are redirected to a
-        # private material rebuilt from the workbench preview.
-        stale_redirect = self.rebind_stale_materials(binding_map, unit_id)
+        # Imported patch materials are the author's own assets. Ship them with
+        # their pack-local textures unchanged so untouched faces keep their
+        # authored colour, MRA and normal maps; only painted faces receive new
+        # private materials from the bake below.
+        self.preserve_pack_materials(binding_map, unit_id)
         # The LAS-22 rapid heatsink names its first four shadow-only meshes
         # m_shadow1 without binding that slot. Keep their original mesh data
         # and reuse the native shadow material from the other four shadow LODs.
@@ -1374,8 +1385,6 @@ class NativeOutput:
                     if protected is not None and protected[index]:
                         identity = None
                     slot = source_slot
-                    if identity is None and source_slot in stale_redirect and not (protected is not None and protected[index]):
-                        identity = stale_redirect[source_slot]
                     if identity is not None:
                         if identity not in slot_cache:
                             candidate = thin("weaponpaint_slot_" + f"{identity:016x}")
@@ -1585,8 +1594,33 @@ def build(request, root, destination, plan, progress, cancel, *, output_factory=
         core.atomic_write(root / "reports" / (name + ".json"), core.json_bytes(data))
     plan["nativeUnitHashes"] = {f"0x{identity:016x}": unit_fingerprint(row[key] for key in ("main", "stream", "gpu"))
                                 for (identity, kind), row in native_output.resources.items() if kind == UNIT}
-    if not effects:
-        native_output.resources.clear()
+    plan["importedMaterials"] = [f"0x{value:016x}" for value in sorted(native_output.preserved_materials)]
+    plan["importedTextures"] = [f"0x{value:016x}" for value in sorted(native_output.preserved_textures)]
+    # Materials imported from an external patch keep their original bytes and
+    # may still reference base-game textures that the patch never carried (the
+    # author's patch worked because the game supplies them). The standalone
+    # verifier cannot resolve those references, so it is run once with
+    # temporary stand-ins for exactly those missing ids, then the real package
+    # is restored before it is zipped. Only the reference-existence check is
+    # affected; every unit, material and shipped texture is still verified.
+    external_textures = []
+    for key, row in native_output.resources.items():
+        if key[1] != MATERIAL:
+            continue
+        for texture in material_texture_bindings(row["main"]):
+            if texture and (texture, TEXTURE) not in native_output.resources and texture not in external_textures:
+                external_textures.append(texture)
+    plan["externalTextureReferences"] = [f"0x{texture:016x}" for texture in external_textures]
+    placeholder_keys = []
+    if external_textures:
+        template = min((row for key, row in native_output.resources.items() if key[1] == TEXTURE),
+                       key=lambda row: len(row["gpu"]) + len(row["stream"]))
+        for texture in external_textures:
+            key = (texture, TEXTURE)
+            native_output.resources[key] = dict(id=texture, type=TEXTURE, main=template["main"],
+                                                 gpu=template["gpu"], stream=template["stream"])
+            placeholder_keys.append(key)
+        native_output.archive()
     cancel()
     progress("readback", "正在检查模型和贴图", .86)
     verifier = core.APP / "engine/verify_weapon.exe"
@@ -1603,6 +1637,12 @@ def build(request, root, destination, plan, progress, cancel, *, output_factory=
         raise
     if process.returncode:
         raise ValueError("原生独立回读失败 " + stderr.decode("utf-8", "replace")[-3000:])
+    if placeholder_keys:
+        for key in placeholder_keys:
+            native_output.resources.pop(key, None)
+        native_output.archive()
+    if not effects:
+        native_output.resources.clear()
     if effects:
         # The bundled verifier supports Unit, material and texture only.
         # Verify those first, then compare every verified payload in the

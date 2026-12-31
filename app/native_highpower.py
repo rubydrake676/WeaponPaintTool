@@ -97,10 +97,12 @@ def verify_resources(sizes, read, pack, plan, profiles, cancel):
             if tex:
                 fallback[default_texture_id(tex)] = tex
     original_defaults = set(fallback.values()) if motion.SURFACE_PARENT in parents else set()
+    imported_materials = {int(value, 16) for value in plan.get("importedMaterials", ())}
+    imported_textures = {int(value, 16) for value in plan.get("importedTextures", ())}
     stage_names = {}
     template_keys = set(shader.paint_variants(original_gpu)) if parents else set()
     private_keys = set()
-    private = ordinary = static = checked_defaults = 0
+    private = ordinary = static = checked_defaults = imported = 0
     seen = set()
     for (identity, kind), (stream_size, gpu_size) in sizes.items():
         cancel()
@@ -118,10 +120,25 @@ def verify_resources(sizes, read, pack, plan, profiles, cancel):
                         read((identity, kind), "gpu") != path.with_suffix(".gpu").read_bytes()):
                     raise ValueError("涂装默认贴图内容发生变化")
                 checked_defaults += 1
+            elif identity in imported_textures:
+                # Author textures carried unchanged from an imported patch are
+                # not stock replacements. Check they are byte-identical to the
+                # imported pack instead of the stock isolation rule.
+                path = pack / "native/texture" / f"{identity:016x}.texture.main"
+                if (not path.is_file() or raw != path.read_bytes()
+                        or read((identity, kind), "gpu") != path.with_suffix(".gpu").read_bytes()):
+                    raise ValueError("导入资产贴图内容发生变化")
+                imported += 1
             elif f"native/texture/{identity:016x}.texture.main" in catalog:
                 raise ValueError("禁止替换军械库的原装贴图")
             continue
         parent = struct.unpack_from("<Q", raw, 24)[0]
+        if identity in imported_materials:
+            path = pack / "native/material" / f"{identity:016x}.material.main"
+            if not path.is_file() or raw != path.read_bytes() or stream_size or gpu_size:
+                raise ValueError("导入资产材质内容发生变化")
+            imported += 1
+            continue
         if parent in CUSTOMIZATION:
             raise ValueError("自定义涂装引用了军械库共享武器材质")
         if stream_size:
@@ -181,5 +198,6 @@ def verify_resources(sizes, read, pack, plan, profiles, cancel):
         raise ValueError("着色程序清单与安装包不一致")
     return dict(status="passed", plannedUnits=len(allowed_units), plannedEffects=len(allowed_effects),
                 privateMaterials=ordinary, privateParents=private, stockLightingParents=static,
-                checkedDefaults=checked_defaults, distinctStages=len(stage_names), privateVariants=len(private_keys),
+                checkedDefaults=checked_defaults, importedResources=imported,
+                distinctStages=len(stage_names), privateVariants=len(private_keys),
                 customizationParents=0, customizationClones=0, changedStockTextures=0)
