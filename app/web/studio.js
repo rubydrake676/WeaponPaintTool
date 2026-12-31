@@ -2809,13 +2809,13 @@ connect('#export-form', 'submit', async event => {
   try {
     const project = state.project;
     const revision = project.revision;
-    const originalQuality = $('#export-original-quality').checked;
-    const plan = await api('/api/export-plan', { project, originalQuality });
+    const quality = $('#export-quality').value;
+    const plan = await api('/api/export-plan', { project, quality });
     if (!plan.canExport) throw new Error(plan.issues[0]?.message || '当前工程没有可导出的涂装。');
     if (state.project !== project || project.revision !== revision) throw new Error('工程已更改，请重新导出。');
     $('#job-message').textContent = '正在生成预览…';
     const request = await capturePreview(Object.keys(plan.animatedLayers).length > 0);
-    const job = await api('/api/export', { ...request, packageName, scope: 'current', originalQuality });
+    const job = await api('/api/export', { ...request, packageName, scope: 'current', quality });
     state.jobId = job.jobId;
     setExportBusy(true);
     await pollJob();

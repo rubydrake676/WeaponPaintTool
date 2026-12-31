@@ -43,6 +43,33 @@ WORKERS = max(1, int(os.environ.get("HD2_EXPORT_WORKERS", "0")) or min(16, os.cp
 CHUNK_BLOCKS = 16384
 POOL = None
 
+# Export quality tiers. The shared projected-decal atlas is what caps in-game
+# texel density on meshes whose native UV islands are tiny, so the tier sets
+# the atlas edge; higher tiers also switch the colour/MRA textures to native
+# BC7 and keep every mip instead of compacting the artwork mips.
+QUALITY_TIERS = {
+    "2k": dict(atlas=2048, bc7=False, keep_mips=False,
+               label="标准 2K（BC1 压缩，兼容）"),
+    "4k": dict(atlas=4096, bc7=True, keep_mips=True,
+               label="高 4K（BC7，推荐）"),
+    "8k": dict(atlas=8192, bc7=True, keep_mips=True,
+               label="极高 8K（BC7，实验，需要大内存）"),
+}
+QUALITY_DEFAULT = "4k"
+
+
+def normalize_quality(quality, original_quality=False):
+    """Map the legacy originalQuality flag and the new tier onto one value."""
+    if quality is None:
+        return QUALITY_DEFAULT if original_quality else "2k"
+    if not isinstance(quality, str) or quality not in QUALITY_TIERS:
+        raise ValueError("导出画质设置无效，请重新打开导出窗口")
+    return quality
+
+
+def atlas_edge(quality):
+    return QUALITY_TIERS[quality]["atlas"]
+
 
 def worker_pool():
     global POOL
@@ -260,12 +287,15 @@ def clip_groups(project, part, layers, clips, units):
             yield [by_id[key] for key in ids]
 
 
-def export_plan(project, scope="current", excluded_shared_units=(), repair_collapsed_uv=False, original_quality=False):
+def export_plan(project, scope="current", excluded_shared_units=(), repair_collapsed_uv=False, original_quality=False,
+                quality=None):
     core.validate_project(project)
     if not isinstance(repair_collapsed_uv, bool):
         raise ValueError("贴花 UV 修复设置无效，请重新打开导出窗口")
     if not isinstance(original_quality, bool):
         raise ValueError("原画质导出设置无效，请重新打开导出窗口")
+    quality = normalize_quality(quality, original_quality)
+    original_quality = quality != "2k"
     if scope != "current":
         raise ValueError("导出范围为当前武器")
     weapon_id = project["activeWeaponId"]
@@ -374,7 +404,7 @@ def export_plan(project, scope="current", excluded_shared_units=(), repair_colla
         issues.append(dict(code="no_changes", message="当前装配没有需要导出的涂装或配件更换。"))
     signature = hashlib.sha256(core.json_bytes(dict(project=project, scope=scope, excludedSharedUnits=sorted(excluded),
                                                     repairCollapsedUV=repair_collapsed_uv,
-                                                    originalQuality=original_quality))).hexdigest()
+                                                    originalQuality=original_quality, quality=quality))).hexdigest()
     return dict(scope=scope, projectRevision=project["revision"], signature=signature,
                 parts=[{key: part[key] for key in ("instanceId", "unitId", "exportUnitId", "label", "role", "variantId")} for part in changed],
                 weapons=[dict(weaponId=identity, label=weapons[identity]["label"]) for identity in assembly["linkedWeaponIds"]],
@@ -383,7 +413,7 @@ def export_plan(project, scope="current", excluded_shared_units=(), repair_colla
                 ammoTargets=ammo_targets, ejectedCasings=effects,
                 selectedAttachments=selected_attachments, sharedUnits=shared, excludedSharedUnits=sorted(excluded),
                 canRepairCollapsedUV=can_repair, repairCollapsedUV=repair_collapsed_uv,
-                originalQuality=original_quality,
+                originalQuality=original_quality, quality=quality,
                 issues=issues, canExport=bool(output_units) and not issues, animatedLayers=animated, gameValidated=False,
                 previewSource="离线工作台预览", assetLocks=project["assetLocks"], flipbookLayouts=layouts)
 
@@ -561,7 +591,7 @@ class NativeOutput:
         effects = {effect for effect in effects if not motion.constant_effect(effect)}
         self.common_effect = next(iter(effects)) if len(effects) == 1 else None
         self.repair_collapsed_uv = False
-        self.original_quality = False
+        self.quality = "2k"
 
     def source_path(self, identity, kind):
         return self.pack / "native" / kind / f"{identity:016x}.{kind}.main"
@@ -603,8 +633,9 @@ class NativeOutput:
         return identity
 
     def texture(self, pixels, template_id, label, *, resident_size=0, emission_tile=0, artwork_samples=None,
-                artwork_colors=False, encode_sqrt=False, original_quality=False):
+                artwork_colors=False, encode_sqrt=False, quality="2k"):
         self.cancel()
+        tier = QUALITY_TIERS[quality]
         solid = pixels if pixels.ndim == 1 else pixels[0, 0] if pixels.strides[:2] == (0, 0) else None
         if solid is None and not emission_tile:
             first = pixels[0, 0]
@@ -615,7 +646,7 @@ class NativeOutput:
         opaque_mra = label == "material_data" and (values.shape[-1] == 3 or np.all(values[..., 3] == 1))
         sample_key = array_digest(artwork_samples) if artwork_samples is not None and solid is None else None
         memory_key = (template_id, pixels.shape, resident_size, emission_tile, opaque_mra, array_digest(values),
-                      sample_key, artwork_colors, encode_sqrt, original_quality)
+                      sample_key, artwork_colors, encode_sqrt, quality)
         if memory_key in self.texture_cache:
             return self.texture_cache[memory_key]
         main, original_gpu, original_stream = self.source(template_id, "texture")
@@ -627,7 +658,7 @@ class NativeOutput:
         # BC3 stores a BC1 color block plus an alpha block. Generated opaque MRA
         # needs only the color block. Animated atlas alpha carries the flow phase.
         fmt = 71 if opaque_mra and template_format == 77 else template_format
-        bc7 = (original_quality and solid is None and not emission_tile
+        bc7 = (tier["bc7"] and solid is None and not emission_tile
                and label in ("base_color_linear", "material_data") and template_format in (71, 77))
         if bc7:
             fmt = 98
@@ -635,7 +666,7 @@ class NativeOutput:
         resident_mips = count - streamed_mips
         solid_side = max(4, 1 << (resident_mips - 1))
         dims = (solid_side, solid_side) if solid is not None else tuple(
-            min(4096, 1 << (length - 1).bit_length()) for length in (pixels.shape[1], pixels.shape[0]))
+            min(tier["atlas"], 1 << (length - 1).bit_length()) for length in (pixels.shape[1], pixels.shape[0]))
         if dims != (width, height) or fmt != template_format:
             width, height = dims
             count = max(dims).bit_length()
@@ -675,7 +706,7 @@ class NativeOutput:
         if encode_sqrt:
             digest.update(b"flipbook-color-sqrt-1")
         if bc7:
-            digest.update(b"original-quality-bc7-1")
+            digest.update(f"original-quality-bc7-{quality}-1".encode("ascii"))
         cache_key = digest.hexdigest()
         cache = core.DATA / "cache/dds" / (cache_key + ".dds")
         meta = cache.with_suffix(".json")
@@ -723,7 +754,7 @@ class NativeOutput:
         if 148 + sum(length for _, _, length in layout) != len(dds):
             raise ValueError("DDS MIP 长度错误")
         top = 0
-        if sample_key and streamed_mips and not original_quality:
+        if sample_key and streamed_mips and not tier["keep_mips"]:
             # The full DDS is identical for all streaming splits. Check decoded
             # colors before assigning the native resource ID and GPU payload.
             if label != "material_data":
@@ -872,12 +903,12 @@ class NativeOutput:
         base = self.texture(base_pixels, 0xad342ea1a6c63069, "base_color_linear", resident_size=color_size,
                             artwork_samples=samples, artwork_colors=bool(clip or surface.get("sharedDecal")),
                             emission_tile=frame_side, encode_sqrt=bool(clip and native_flipbook.companded_color(clip)),
-                            original_quality=self.original_quality)
+                            quality=self.quality)
         normal = self.texture(np.array([.5, .5, 1., 1.]), 0x3b0e8a63c4d525ee, "clean_normal")
         mra = self.texture(surface["parameters"], 0x151f34f6d35f3ee6, "material_data", artwork_samples=samples,
                            emission_tile=frame_side, resident_size=color_size if clip else (
                                resident_size if surface.get("brushPaint") or surface.get("nativeBrushUV") else 0),
-                           original_quality=self.original_quality)
+                           quality=self.quality)
         bindings = {thin("albedo"): base, thin("normal"): normal, thin("mra"): mra}
         emission_texture = None
         animated = surface.get("animated")
@@ -1019,7 +1050,14 @@ class NativeOutput:
                 start += count
             fitted = dict(part, materialGroups=groups)
             shared_uv = mesh_id is None
-            baked = baker.surfaces(fitted, self.project, 2048 if shared_uv else 512, self.cancel,
+            # The imported mesh can have UV islands far smaller than the
+            # projected artwork, so the baked atlas is what caps the in-game
+            # texel density. The quality tier raises the shared projected-decal
+            # atlas (4K by default, 8K on request) so those faces get enough texels.
+            atlas = 2048 if shared_uv else 512
+            if shared_uv and QUALITY_TIERS[self.quality]["atlas"] > atlas:
+                atlas = QUALITY_TIERS[self.quality]["atlas"]
+            baked = baker.surfaces(fitted, self.project, atlas, self.cancel,
                                    native_motion=True, native_unit=parsed, geometry=(positions, uvs, refs), shared_uv=shared_uv,
                                    repair_collapsed_uv=self.repair_collapsed_uv, frame_cache=self.frame_cache)
             for ref in refs:
@@ -1478,7 +1516,8 @@ def execute(request, root, progress, cancel):
     try:
         cancel()
         plan = export_plan(request["project"], request.get("scope", "current"), request.get("excludedSharedUnits", ()),
-                           request.get("repairCollapsedUV", False), request.get("originalQuality", False))
+                           request.get("repairCollapsedUV", False), request.get("originalQuality", False),
+                           request.get("quality"))
         if not plan["canExport"]:
             raise ValueError("\n".join(issue["message"] for issue in plan["issues"]) or "请选择导出部件")
         return build(request, root, core.EXPORT_ROOT, plan, progress, cancel)
@@ -1509,7 +1548,7 @@ def build(request, root, destination, plan, progress, cancel, *, output_factory=
     target_ids = {part["instanceId"] for part in plan["parts"]}
     native_output = output_factory(root, project, progress, cancel)
     native_output.repair_collapsed_uv = plan.get("repairCollapsedUV", False)
-    native_output.original_quality = plan.get("originalQuality", False)
+    native_output.quality = plan.get("quality", "2k")
     for item in plan["removedAttachments"]:
         native_output.empty_unit(item["exportUnitId"], item["templateUnitId"])
     units = defaultdict(list)
