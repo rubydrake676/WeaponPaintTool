@@ -2578,15 +2578,34 @@ connect('#new-project', 'click', async () => {
 });
 connect('#open-project', 'click', async () => {
   const projects = await api('/api/projects');
-  $('#saved-projects').replaceChildren();
-  for (const project of projects.sort((a, b) => b.modified - a.modified)) {
-    const button = document.createElement('button');
-    button.className = 'project-item';
-    button.textContent = project.name;
-    button.addEventListener('click', () => openProject({ path: project.path }).catch(handleError));
-    $('#saved-projects').append(button);
-  }
-  if (!projects.length) $('#saved-projects').innerHTML = '<p class="empty">保存的工程会显示在这里。</p>';
+  const list = $('#saved-projects');
+  const render = () => {
+    list.replaceChildren();
+    for (const project of projects.sort((a, b) => b.modified - a.modified)) {
+      const row = document.createElement('div');
+      row.className = 'project-row';
+      const button = document.createElement('button');
+      button.className = 'project-item';
+      button.textContent = project.name;
+      button.addEventListener('click', () => openProject({ path: project.path }).catch(handleError));
+      const remove = document.createElement('button');
+      remove.className = 'project-delete';
+      remove.textContent = '删除';
+      remove.title = '删除此保存的工程版本';
+      remove.addEventListener('click', async () => {
+        if (!await confirmAssetDelete(`删除工程「${project.name}」？此操作不可恢复。`, '删除工程')) return;
+        await api('/api/project-delete', { path: project.path, currentProjectId: state.project.projectId });
+        const index = projects.indexOf(project);
+        if (index >= 0) projects.splice(index, 1);
+        render();
+        toast('已删除工程 ' + project.name);
+      });
+      row.append(button, remove);
+      list.append(row);
+    }
+    if (!projects.length) list.innerHTML = '<p class="empty">保存的工程会显示在这里。</p>';
+  };
+  render();
   $('#open-dialog').showModal();
 });
 connect('#browse-project', 'click', () => $('#project-input').click());
@@ -2829,7 +2848,14 @@ async function renderAssetList() {
   const [packs, stock] = await Promise.all([api('/api/asset-packs'), api('/api/stock-status')]);
   setStockStatus(stock);
   const projectLocks = new Set(Object.values(state.project.assetLocks || {}));
-  $('#asset-info').innerHTML = packs.map(pack => {
+  const visible = packs.filter(pack => {
+    const manifest = pack.manifest;
+    return manifest.catalogHash === projectPackHash(state.project)
+      || projectLocks.has(manifest.catalogHash)
+      || pack.id === state.migrationTarget
+      || pack.id.startsWith('stock/');
+  });
+  $('#asset-info').innerHTML = visible.map(pack => {
     const manifest = pack.manifest;
     const installed = pack.id.startsWith('installed/');
     const current = manifest.catalogHash === projectPackHash(state.project) ? ' · 当前工程' : '';
@@ -2840,12 +2866,16 @@ async function renderAssetList() {
     const migrate = installed && manifest.catalogHash !== projectPackHash(state.project)
       ? `<button class="pack-migrate" data-target="${escapeHTML(pack.id)}" data-label="${escapeHTML(targetLabel)}">迁移到此版本</button>`
       : '';
-    const inUse = pack.inUse || projectLocks.has(manifest.catalogHash);
+    const savedUsers = Array.isArray(pack.savedUsers) ? pack.savedUsers : [];
+    const inUse = pack.inUse || projectLocks.has(manifest.catalogHash) || savedUsers.length > 0;
     const remove = installed
-      ? `<button class="pack-delete" data-id="${escapeHTML(pack.id)}" data-label="${escapeHTML(targetLabel)}" ${inUse ? 'disabled title="工程或恢复快照仍在使用此资产"' : ''}>删除</button>`
+      ? `<button class="pack-delete" data-id="${escapeHTML(pack.id)}" data-label="${escapeHTML(targetLabel)}" ${inUse ? 'disabled title="当前工程、自动保存或已保存工程仍在使用此资产；请先删除相关工程版本"' : ''}>删除</button>`
+      : '';
+    const savedInfo = savedUsers.length
+      ? `<p class="subtle">已保存工程 ${escapeHTML(savedUsers.length)} 处在用：${escapeHTML(savedUsers.join('、'))}（删除对应工程版本后可删资产）</p>`
       : '';
     const actions = (migrate || remove) ? `<div class="button-row">${migrate}${remove}</div>` : '';
-    return `<h3>${escapeHTML(name)}</h3><p class="capability">${escapeHTML(manifest.packId)} / ${escapeHTML(manifest.version)} · ${escapeHTML(manifest.units)} 个原生 Unit · 构建 ${escapeHTML(manifest.gameBuild)}${escapeHTML(current)}${escapeHTML(active)}${escapeHTML(imported)}</p>${actions}`;
+    return `<h3>${escapeHTML(name)}</h3><p class="capability">${escapeHTML(manifest.packId)} / ${escapeHTML(manifest.version)} · ${escapeHTML(manifest.units)} 个原生 Unit · 构建 ${escapeHTML(manifest.gameBuild)}${escapeHTML(current)}${escapeHTML(active)}${escapeHTML(imported)}</p>${savedInfo}${actions}`;
   }).join('');
   const imported = packs.find(pack => pack.id === state.migrationTarget);
   if (imported) {
@@ -2894,9 +2924,10 @@ connect('#asset-name-form', 'submit', event => {
 connect('#asset-name-cancel', 'click', () => $('#asset-name-dialog').close());
 
 let assetDeleteResolve = null;
-function confirmAssetDelete(message) {
+function confirmAssetDelete(message, title = '删除资产') {
   return new Promise(resolve => {
     const dialog = $('#asset-delete-dialog');
+    $('#asset-delete-title').textContent = title;
     $('#asset-delete-message').textContent = message;
     assetDeleteResolve = resolve;
     dialog.addEventListener('close', () => {
