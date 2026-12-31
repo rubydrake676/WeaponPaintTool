@@ -1019,7 +1019,14 @@ class NativeOutput:
                 start += count
             fitted = dict(part, materialGroups=groups)
             shared_uv = mesh_id is None
-            baked = baker.surfaces(fitted, self.project, 2048 if shared_uv else 512, self.cancel,
+            # The imported mesh can have UV islands far smaller than the
+            # projected artwork, so the baked atlas is what caps the in-game
+            # texel density. The original-quality export doubles the shared
+            # decal atlas to 4096 so those faces still receive enough texels.
+            atlas = 2048 if shared_uv else 512
+            if shared_uv and self.original_quality:
+                atlas = 4096
+            baked = baker.surfaces(fitted, self.project, atlas, self.cancel,
                                    native_motion=True, native_unit=parsed, geometry=(positions, uvs, refs), shared_uv=shared_uv,
                                    repair_collapsed_uv=self.repair_collapsed_uv, frame_cache=self.frame_cache)
             for ref in refs:
