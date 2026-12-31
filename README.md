@@ -1,12 +1,7 @@
 # WeaponPaintTool 武器涂装工具
 
 感谢原作者 [StarAiri（strawberry0321）](https://github.com/strawberry0321/WeaponPaintTool)！
-本分支为 Vibe Coding
-
-这份文档用大白话记录 `rubydrake676/WeaponPaintTool` 这个分支相对原作者版本做了哪些改动、每个功能干什么用，以及实现时用过的一些"绕路"做法。给以后自己看，也给想改这个工具的人参考。
-
-上游原作者仓库：<https://github.com/strawberry0321/WeaponPaintTool>
-本分支仓库：<https://github.com/rubydrake676/WeaponPaintTool>
+本分支为 Vibe Coding，包括Readme等内容
 
 ---
 
